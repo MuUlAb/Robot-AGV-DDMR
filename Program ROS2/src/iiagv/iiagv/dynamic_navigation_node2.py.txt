@@ -1,0 +1,612 @@
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from nav_msgs.msg import Odometry, Path
+from sensor_msgs.msg import LaserScan
+from geometry_msgs.msg import Twist, PoseStamped
+import numpy as np
+import math
+from typing import List, Tuple, Optional
+
+class DynamicNavigationNode(Node):
+    def __init__(self):
+        super().__init__('dynamic_navigation_node')
+        
+        # Declare parameters with improved default values
+        self.declare_parameter('num_lanes', 11)
+        self.declare_parameter('lane_angular_spacing', 10.0)  # degrees
+        self.declare_parameter('lane_width', 0.3)  # meters
+        self.declare_parameter('lookahead_distance', 1.2)  # meters
+        self.declare_parameter('max_linear_velocity', 0.5)  # m/s
+        self.declare_parameter('max_angular_velocity', 0.6)  # rad/s - further reduced
+        
+        # PID Controller parameters - TUNED FOR STABILITY
+        self.declare_parameter('angular_kp', 0.8)  # Reduced from 1.0
+        self.declare_parameter('angular_ki', 0.02)  # Reduced integral gain
+        self.declare_parameter('angular_kd', 0.15)  # Reduced derivative
+        self.declare_parameter('velocity_damping_factor', 0.4)  # Reduced damping
+        
+        # Stability parameters - IMPROVED
+        self.declare_parameter('dead_zone_angle', 0.1)  # Increased to ~6 degrees
+        self.declare_parameter('emergency_stop_distance', 0.2)  # meters
+        self.declare_parameter('deceleration_distance', 0.8)  # meters
+        self.declare_parameter('path_lookahead_distance', 1.0)  # Base lookahead
+        self.declare_parameter('min_lookahead_distance', 0.3)  # Minimum lookahead
+        
+        # GOAL HANDLING PARAMETERS - NEW
+        self.declare_parameter('goal_position_tolerance', 0.15)  # meters
+        self.declare_parameter('goal_orientation_tolerance', 0.2)  # radians (~11 degrees)
+        self.declare_parameter('goal_velocity_tolerance', 0.05)  # m/s
+        self.declare_parameter('goal_stop_time', 2.0)  # seconds to stay stopped at goal
+        
+        # SMOOTHING PARAMETERS - IMPROVED
+        self.declare_parameter('heading_change_limit', 0.5)  # Increased from 0.3
+        self.declare_parameter('velocity_smooth_factor', 0.7)  # For velocity smoothing
+        
+        # Get parameters
+        self.num_lanes = self.get_parameter('num_lanes').value
+        self.lane_angular_spacing = math.radians(self.get_parameter('lane_angular_spacing').value)
+        self.lane_width = self.get_parameter('lane_width').value
+        self.lookahead_distance = self.get_parameter('lookahead_distance').value
+        self.max_linear_vel = self.get_parameter('max_linear_velocity').value
+        self.max_angular_vel = self.get_parameter('max_angular_velocity').value
+        
+        # PID parameters
+        self.angular_kp = self.get_parameter('angular_kp').value
+        self.angular_ki = self.get_parameter('angular_ki').value
+        self.angular_kd = self.get_parameter('angular_kd').value
+        self.damping_factor = self.get_parameter('velocity_damping_factor').value
+        
+        # Stability parameters
+        self.dead_zone = self.get_parameter('dead_zone_angle').value
+        self.emergency_distance = self.get_parameter('emergency_stop_distance').value
+        self.decel_distance = self.get_parameter('deceleration_distance').value
+        self.path_lookahead = self.get_parameter('path_lookahead_distance').value
+        self.min_lookahead = self.get_parameter('min_lookahead_distance').value
+        
+        # Goal handling parameters - NEW
+        self.goal_pos_tol = self.get_parameter('goal_position_tolerance').value
+        self.goal_orient_tol = self.get_parameter('goal_orientation_tolerance').value
+        self.goal_vel_tol = self.get_parameter('goal_velocity_tolerance').value
+        self.goal_stop_time = self.get_parameter('goal_stop_time').value
+        
+        # Smoothing parameters
+        self.heading_change_limit = self.get_parameter('heading_change_limit').value
+        self.velocity_smooth_factor = self.get_parameter('velocity_smooth_factor').value
+        
+        # Initialize state variables
+        self.current_pose = None
+        self.current_velocity = None
+        self.planned_path = None
+        self.laser_scan = None
+        self.selected_lane = 0
+        
+        # PID controller state
+        self.previous_angular_error = 0.0
+        self.integral_angular_error = 0.0
+        self.last_time = None
+        
+        # Smoothing variables
+        self.previous_target_heading = None
+        self.previous_linear_vel = 0.0
+        self.previous_angular_vel = 0.0
+        
+        # Goal handling state - NEW
+        self.goal_reached = False
+        self.goal_reached_time = None
+        self.is_at_goal = False
+        
+        # Create subscribers
+        self.odom_sub = self.create_subscription(
+            Odometry,
+            '/odometry/filtered',
+            self.odometry_callback,
+            10
+        )
+        
+        self.path_sub = self.create_subscription(
+            Path,
+            '/planned_path',
+            self.path_callback,
+            10
+        )
+        
+        self.scan_sub = self.create_subscription(
+            LaserScan,
+            '/scan_filtered',
+            self.scan_callback,
+            10
+        )
+        
+        # Create publisher
+        self.cmd_vel_pub = self.create_publisher(
+            Twist,
+            '/cmd_vel',
+            10
+        )
+        
+        # Create timer for main navigation loop - REDUCED FREQUENCY
+        self.timer = self.create_timer(0.15, self.navigation_callback)  # ~6.7 Hz instead of 10 Hz
+        
+        self.get_logger().info(f'Dynamic Navigation Node initialized with {self.num_lanes} lanes and improved PID control')
+    
+    def odometry_callback(self, msg: Odometry):
+        """Handle odometry updates"""
+        self.current_pose = msg.pose.pose
+        self.current_velocity = msg.twist.twist
+    
+    def path_callback(self, msg: Path):
+        """Handle planned path updates"""
+        self.planned_path = msg
+        if len(msg.poses) > 0:
+            self.get_logger().info(f'Received planned path with {len(msg.poses)} waypoints')
+            # Reset states when new path received
+            self.reset_navigation_state()
+    
+    def scan_callback(self, msg: LaserScan):
+        """Handle laser scan updates"""
+        self.laser_scan = msg
+    
+    def reset_navigation_state(self):
+        """Reset all navigation states"""
+        self.previous_angular_error = 0.0
+        self.integral_angular_error = 0.0
+        self.last_time = None
+        self.previous_target_heading = None
+        self.previous_linear_vel = 0.0
+        self.previous_angular_vel = 0.0
+        self.goal_reached = False
+        self.goal_reached_time = None
+        self.is_at_goal = False
+    
+    def get_robot_heading(self) -> float:
+        """Extract robot heading from current pose"""
+        if self.current_pose is None:
+            return 0.0
+        
+        # Convert quaternion to euler angle (yaw)
+        q = self.current_pose.orientation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 
+                        1 - 2 * (q.y * q.y + q.z * q.z))
+        return yaw
+    
+    def distance_to_goal(self) -> float:
+        """Calculate distance to final goal"""
+        if (self.planned_path is None or len(self.planned_path.poses) == 0 or 
+            self.current_pose is None):
+            return float('inf')
+        
+        goal_pose = self.planned_path.poses[-1].pose.position
+        robot_x = self.current_pose.position.x
+        robot_y = self.current_pose.position.y
+        
+        return math.sqrt((goal_pose.x - robot_x)**2 + (goal_pose.y - robot_y)**2)
+    
+    def is_robot_at_goal(self) -> bool:
+        """Check if robot has reached the final goal with proper tolerances"""
+        if (self.planned_path is None or len(self.planned_path.poses) == 0 or 
+            self.current_pose is None or self.current_velocity is None):
+            return False
+        
+        # Check position tolerance
+        distance_to_goal = self.distance_to_goal()
+        if distance_to_goal > self.goal_pos_tol:
+            return False
+        
+        # Check velocity tolerance (robot should be nearly stopped)
+        linear_speed = math.sqrt(self.current_velocity.linear.x**2 + 
+                               self.current_velocity.linear.y**2)
+        angular_speed = abs(self.current_velocity.angular.z)
+        
+        if linear_speed > self.goal_vel_tol or angular_speed > self.goal_vel_tol:
+            return False
+        
+        # Optional: Check orientation tolerance if goal has specific orientation
+        goal_pose = self.planned_path.poses[-1].pose
+        goal_q = goal_pose.orientation
+        goal_yaw = math.atan2(2 * (goal_q.w * goal_q.z + goal_q.x * goal_q.y), 
+                             1 - 2 * (goal_q.y * goal_q.y + goal_q.z * goal_q.z))
+        
+        robot_yaw = self.get_robot_heading()
+        yaw_error = abs(self.normalize_angle(goal_yaw - robot_yaw))
+        
+        return yaw_error <= self.goal_orient_tol
+    
+    def find_lookahead_point(self) -> Optional[Tuple[float, float]]:
+        """Find lookahead point on path with adaptive distance"""
+        if self.planned_path is None or len(self.planned_path.poses) < 2:
+            return None
+        
+        if self.current_pose is None:
+            return None
+        
+        robot_x = self.current_pose.position.x
+        robot_y = self.current_pose.position.y
+        
+        # Adaptive lookahead distance based on distance to goal
+        distance_to_goal = self.distance_to_goal()
+        
+        # Reduce lookahead distance when approaching goal
+        if distance_to_goal < 1.0:
+            adaptive_lookahead = max(self.min_lookahead, 
+                                   self.path_lookahead * (distance_to_goal / 1.0))
+        else:
+            adaptive_lookahead = self.path_lookahead
+        
+        # Find closest point on path
+        min_dist = float('inf')
+        closest_idx = 0
+        
+        for i, pose_stamped in enumerate(self.planned_path.poses):
+            dx = pose_stamped.pose.position.x - robot_x
+            dy = pose_stamped.pose.position.y - robot_y
+            dist = math.sqrt(dx*dx + dy*dy)
+            
+            if dist < min_dist:
+                min_dist = dist
+                closest_idx = i
+        
+        # Search for point at adaptive lookahead distance from closest point
+        cumulative_dist = 0.0
+        
+        for i in range(closest_idx, len(self.planned_path.poses) - 1):
+            p1 = self.planned_path.poses[i].pose.position
+            p2 = self.planned_path.poses[i + 1].pose.position
+            
+            segment_length = math.sqrt((p2.x - p1.x)**2 + (p2.y - p1.y)**2)
+            
+            if cumulative_dist + segment_length >= adaptive_lookahead:
+                # Interpolate along this segment
+                remaining_dist = adaptive_lookahead - cumulative_dist
+                ratio = remaining_dist / segment_length if segment_length > 0 else 0
+                
+                lookahead_x = p1.x + ratio * (p2.x - p1.x)
+                lookahead_y = p1.y + ratio * (p2.y - p1.y)
+                
+                return (lookahead_x, lookahead_y)
+            
+            cumulative_dist += segment_length
+        
+        # If close to goal, return goal position
+        if distance_to_goal < adaptive_lookahead:
+            end_pose = self.planned_path.poses[-1].pose.position
+            return (end_pose.x, end_pose.y)
+        
+        return None
+    
+    def get_target_heading_from_path(self) -> Optional[float]:
+        """Calculate target heading from planned path using adaptive lookahead"""
+        lookahead_point = self.find_lookahead_point()
+        if lookahead_point is None:
+            return None
+        
+        robot_x = self.current_pose.position.x
+        robot_y = self.current_pose.position.y
+        
+        # Calculate heading towards lookahead point
+        dx = lookahead_point[0] - robot_x
+        dy = lookahead_point[1] - robot_y
+        
+        target_heading = math.atan2(dy, dx)
+        
+        # IMPROVED heading smoothing with adaptive rate limiting
+        if self.previous_target_heading is not None:
+            heading_change = self.normalize_angle(target_heading - self.previous_target_heading)
+            
+            # Adaptive heading change limit based on robot speed
+            current_speed = 0.0
+            if self.current_velocity:
+                current_speed = abs(self.current_velocity.linear.x)
+            
+            # Slower robots can turn more sharply
+            adaptive_limit = self.heading_change_limit * (0.5 + current_speed / self.max_linear_vel)
+            
+            # Limit heading change rate
+            if abs(heading_change) > adaptive_limit:
+                if heading_change > 0:
+                    target_heading = self.previous_target_heading + adaptive_limit
+                else:
+                    target_heading = self.previous_target_heading - adaptive_limit
+        
+        self.previous_target_heading = target_heading
+        return target_heading
+    
+    def generate_lane_headings(self, base_heading: float) -> List[float]:
+        """Generate headings for all lanes"""
+        lanes = []
+        
+        # Calculate lane indices (symmetric around center)
+        half_lanes = self.num_lanes // 2
+        
+        for i in range(self.num_lanes):
+            lane_offset = (i - half_lanes) * self.lane_angular_spacing
+            lane_heading = base_heading + lane_offset
+            lanes.append(lane_heading)
+        
+        return lanes
+    
+    def check_lane_collision(self, lane_heading: float) -> bool:
+        """Check if a lane has collision with obstacles"""
+        if self.laser_scan is None:
+            return True  # Conservative: assume collision if no scan data
+        
+        robot_heading = self.get_robot_heading()
+        
+        # Check laser scan points
+        for i, range_val in enumerate(self.laser_scan.ranges):
+            if math.isnan(range_val) or math.isinf(range_val):
+                continue
+            
+            if range_val > self.laser_scan.range_max or range_val < self.laser_scan.range_min:
+                continue
+            
+            # Calculate angle of this laser point
+            point_angle = self.laser_scan.angle_min + i * self.laser_scan.angle_increment
+            absolute_angle = robot_heading + point_angle
+            
+            # Check if point is in the lane corridor
+            angle_diff = self.normalize_angle(absolute_angle - lane_heading)
+            
+            # Check if point is within lane width and lookahead distance
+            if abs(angle_diff) < (self.lane_width / (2 * range_val)) and range_val < self.lookahead_distance:
+                return True  # Collision detected
+        
+        return False  # No collision
+    
+    def normalize_angle(self, angle: float) -> float:
+        """Normalize angle to [-pi, pi]"""
+        while angle > math.pi:
+            angle -= 2 * math.pi
+        while angle < -math.pi:
+            angle += 2 * math.pi
+        return angle
+    
+    def select_optimal_lane(self, lane_headings: List[float]) -> int:
+        """Select the best available lane using priority-based algorithm"""
+        # Create priority order: center first, then alternating left/right
+        half_lanes = self.num_lanes // 2
+        priority_order = [half_lanes]  # Center lane
+        
+        for offset in range(1, half_lanes + 1):
+            if half_lanes + offset < self.num_lanes:
+                priority_order.append(half_lanes + offset)  # Right lanes
+            if half_lanes - offset >= 0:
+                priority_order.append(half_lanes - offset)  # Left lanes
+        
+        # Check lanes in priority order
+        for lane_idx in priority_order:
+            if not self.check_lane_collision(lane_headings[lane_idx]):
+                return lane_idx
+        
+        # If all lanes blocked, return center lane (emergency stop will handle this)
+        return half_lanes
+    
+    def get_min_obstacle_distance(self) -> float:
+        """Get minimum distance to any obstacle in front"""
+        if self.laser_scan is None:
+            return float('inf')
+        
+        min_dist = float('inf')
+        
+        # Check forward-facing laser points
+        for i, range_val in enumerate(self.laser_scan.ranges):
+            if math.isnan(range_val) or math.isinf(range_val):
+                continue
+            
+            point_angle = self.laser_scan.angle_min + i * self.laser_scan.angle_increment
+            
+            # Only consider points in front (±60 degrees)
+            if abs(point_angle) < math.pi/3:
+                min_dist = min(min_dist, range_val)
+        
+        return min_dist
+    
+    def calculate_angular_velocity_pid(self, heading_error: float) -> float:
+        """Calculate angular velocity using improved PID controller"""
+        current_time = self.get_clock().now().nanoseconds / 1e9
+        
+        # IMPROVED dead zone with gradual transition
+        if abs(heading_error) < self.dead_zone:
+            # Gradual transition instead of hard cutoff
+            heading_error *= (abs(heading_error) / self.dead_zone) ** 2
+        
+        if self.last_time is None:
+            dt = 0.15  # Match timer frequency
+        else:
+            dt = current_time - self.last_time
+            dt = max(dt, 0.01)  # Prevent division by zero
+        
+        # PID terms
+        proportional = self.angular_kp * heading_error
+        
+        # Integral term with improved windup protection
+        self.integral_angular_error += heading_error * dt
+        # Dynamic integral limit based on current error
+        max_integral = 0.3 / (self.angular_ki + 1e-6)
+        self.integral_angular_error = max(-max_integral, min(max_integral, self.integral_angular_error))
+        integral = self.angular_ki * self.integral_angular_error
+        
+        # Derivative term with noise filtering
+        derivative_error = (heading_error - self.previous_angular_error) / dt
+        derivative = self.angular_kd * derivative_error
+        
+        # Current angular velocity for damping
+        current_angular_vel = 0.0
+        if self.current_velocity:
+            current_angular_vel = self.current_velocity.angular.z
+        
+        # PID output with improved damping
+        angular_vel = proportional + integral + derivative - self.damping_factor * current_angular_vel
+        
+        # SMOOTH velocity changes
+        angular_vel = (self.velocity_smooth_factor * self.previous_angular_vel + 
+                      (1 - self.velocity_smooth_factor) * angular_vel)
+        
+        # Limit angular velocity
+        angular_vel = max(-self.max_angular_vel, min(self.max_angular_vel, angular_vel))
+        
+        # Update for next iteration
+        self.previous_angular_error = heading_error
+        self.previous_angular_vel = angular_vel
+        self.last_time = current_time
+        
+        return angular_vel
+    
+    def calculate_velocities(self, target_heading: float) -> Tuple[float, float]:
+        """Calculate linear and angular velocities with improved control"""
+        if self.current_pose is None:
+            return 0.0, 0.0
+        
+        robot_heading = self.get_robot_heading()
+        heading_error = self.normalize_angle(target_heading - robot_heading)
+        
+        # Calculate angular velocity using PID controller
+        angular_vel = self.calculate_angular_velocity_pid(heading_error)
+        
+        # Calculate linear velocity based on obstacle distance and turning
+        min_obstacle_dist = self.get_min_obstacle_distance()
+        
+        # Emergency stop
+        if min_obstacle_dist < self.emergency_distance:
+            return 0.0, 0.0
+        
+        # Deceleration profile for obstacles
+        if min_obstacle_dist < self.decel_distance:
+            obstacle_speed_factor = (min_obstacle_dist - self.emergency_distance) / (self.decel_distance - self.emergency_distance)
+            obstacle_speed_factor = max(0.1, obstacle_speed_factor)  # Minimum 10% speed
+        else:
+            obstacle_speed_factor = 1.0
+        
+        # IMPROVED speed reduction when turning
+        turn_factor = max(0.3, 1.0 - 1.5 * abs(heading_error) / math.pi)
+        
+        # Speed reduction based on angular velocity
+        angular_speed_factor = max(0.4, 1.0 - 0.8 * abs(angular_vel) / self.max_angular_vel)
+        
+        # Distance-based speed reduction near goal
+        distance_to_goal = self.distance_to_goal()
+        if distance_to_goal < 0.5:
+            goal_speed_factor = max(0.2, distance_to_goal / 0.5)
+        else:
+            goal_speed_factor = 1.0
+        
+        # Combine all speed factors
+        linear_vel = self.max_linear_vel * obstacle_speed_factor * turn_factor * angular_speed_factor * goal_speed_factor
+        
+        # SMOOTH linear velocity changes
+        linear_vel = (self.velocity_smooth_factor * self.previous_linear_vel + 
+                     (1 - self.velocity_smooth_factor) * linear_vel)
+        
+        self.previous_linear_vel = linear_vel
+        
+        return linear_vel, angular_vel
+    
+    def navigation_callback(self):
+        """Main navigation loop with improved goal handling"""
+        # Check if we have all required data
+        if (self.current_pose is None or 
+            self.laser_scan is None or 
+            self.planned_path is None or 
+            len(self.planned_path.poses) == 0):
+            
+            # Publish stop command
+            cmd = Twist()
+            self.cmd_vel_pub.publish(cmd)
+            return
+        
+        # CHECK IF GOAL IS REACHED - NEW LOGIC
+        if self.is_robot_at_goal():
+            if not self.goal_reached:
+                # First time reaching goal
+                self.goal_reached = True
+                self.goal_reached_time = self.get_clock().now()
+                self.get_logger().info('Goal reached! Stopping robot.')
+            
+            # Check if we should stay stopped
+            if self.goal_reached_time is not None:
+                time_at_goal = (self.get_clock().now() - self.goal_reached_time).nanoseconds / 1e9
+                if time_at_goal >= self.goal_stop_time:
+                    self.is_at_goal = True
+                    self.get_logger().info('Goal confirmed. Robot will remain stopped.')
+            
+            # Publish stop command
+            cmd = Twist()
+            self.cmd_vel_pub.publish(cmd)
+            return
+        else:
+            # Reset goal state if robot moves away from goal
+            if self.goal_reached and self.distance_to_goal() > self.goal_pos_tol * 1.5:
+                self.goal_reached = False
+                self.goal_reached_time = None
+                self.is_at_goal = False
+        
+        # If confirmed at goal, stay stopped
+        if self.is_at_goal:
+            cmd = Twist()
+            self.cmd_vel_pub.publish(cmd)
+            return
+        
+        # Get target heading from planned path
+        base_heading = self.get_target_heading_from_path()
+        if base_heading is None:
+            # End of path reached but not at goal tolerance
+            cmd = Twist()
+            self.cmd_vel_pub.publish(cmd)
+            return
+        
+        # Generate lane options
+        lane_headings = self.generate_lane_headings(base_heading)
+        
+        # Select optimal lane
+        selected_lane_idx = self.select_optimal_lane(lane_headings)
+        selected_heading = lane_headings[selected_lane_idx]
+        
+        # Update selected lane (for logging/debugging)
+        if selected_lane_idx != self.selected_lane:
+            lane_offset = selected_lane_idx - (self.num_lanes // 2)
+            self.get_logger().info(f'Lane changed to: {lane_offset} (index: {selected_lane_idx})')
+            self.selected_lane = selected_lane_idx
+        
+        # Calculate velocities
+        linear_vel, angular_vel = self.calculate_velocities(selected_heading)
+        
+        # Create and publish command
+        cmd = Twist()
+        cmd.linear.x = linear_vel
+        cmd.angular.z = angular_vel
+        
+        self.cmd_vel_pub.publish(cmd)
+        
+        # Log current state periodically (every ~3 seconds)
+        if self.get_clock().now().nanoseconds % 3000000000 < 300000000:
+            min_dist = self.get_min_obstacle_distance()
+            robot_heading = self.get_robot_heading()
+            heading_error = self.normalize_angle(selected_heading - robot_heading)
+            distance_to_goal = self.distance_to_goal()
+            
+            self.get_logger().info(
+                f'Lane: {selected_lane_idx - self.num_lanes//2}, '
+                f'Heading error: {math.degrees(heading_error):.1f}°, '
+                f'Lin: {linear_vel:.2f}, Ang: {angular_vel:.2f}, '
+                f'Min dist: {min_dist:.2f}m, Goal dist: {distance_to_goal:.2f}m'
+            )
+
+def main(args=None):
+    rclpy.init(args=args)
+    
+    node = DynamicNavigationNode()
+    
+    try:
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        # Send stop command before shutting down
+        cmd = Twist()
+        node.cmd_vel_pub.publish(cmd)
+        node.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()

@@ -1,0 +1,911 @@
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+import numpy as np
+import heapq
+import threading
+import time
+from collections import deque
+import math
+
+# ROS2 messages
+from nav_msgs.msg import OccupancyGrid, Path
+from geometry_msgs.msg import PoseStamped, Point, Quaternion
+from tf2_ros import Buffer, TransformListener
+import tf2_geometry_msgs
+from tf_transformations import euler_from_quaternion, quaternion_from_euler
+
+class AStarPathPlanner(Node):
+    def __init__(self):
+        super().__init__('astar_path_planner')
+        
+        # QoS profiles untuk efisiensi
+        qos_profile = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1
+        )
+        
+        # TF setup
+        self.tf_buffer = Buffer()
+        self.tf_listener = TransformListener(self.tf_buffer, self)
+        
+        # Subscribers
+        self.costmap_sub = self.create_subscription(
+            OccupancyGrid,
+            '/global_costmap',
+            self.costmap_callback,
+            qos_profile
+        )
+        
+        self.goal_sub = self.create_subscription(
+            PoseStamped,
+            '/goal_pose',
+            self.goal_callback,
+            qos_profile
+        )
+        
+        # Publisher
+        self.path_pub = self.create_publisher(Path, '/planned_path', 10)
+        
+        # Variables
+        self.costmap = None
+        self.costmap_data = None  # Cache numpy array
+        self.current_goal = None
+        self.map_frame = 'map'
+        self.robot_frame = 'base_footprint'
+        
+        # Path planning parameters (optimized for low-end hardware)
+        self.inflation_radius = 3  # pixels for obstacle inflation
+        self.max_planning_time = 50.0  # seconds
+        self.max_nodes = 8000  # Reduced for better performance
+        
+        # NEW: Waypoint density parameters
+        self.waypoint_spacing = 0.1  # meters - jarak antar waypoint yang diinginkan
+        self.min_waypoint_spacing = 0.05  # minimum spacing to avoid too dense points
+        self.max_waypoint_spacing = 0.3   # maximum spacing before interpolation
+        self.enable_waypoint_densification = True  # toggle feature
+        
+        # Cache untuk optimasi
+        self.last_robot_position = None
+        self.path_cache = {}  # Simple path caching
+        self.costmap_hash = None
+        
+        # Threading untuk menghindari blocking
+        self.planning_lock = threading.RLock()
+        self.is_planning = False
+        self.planning_count = 0
+        self.last_successful_path = None
+        
+        # Optimized neighbor directions (pre-computed)
+        self.directions = [
+            (0, 1, 1.0), (0, -1, 1.0), (1, 0, 1.0), (-1, 0, 1.0),  # Cardinal
+            (1, 1, 1.414), (-1, 1, 1.414), (1, -1, 1.414), (-1, -1, 1.414)  # Diagonal
+        ]
+        
+        # Distance threshold untuk re-planning
+        self.replan_threshold = 1.0  # meters
+        self.goal_tolerance = 0.1  # meters
+        
+        # Timer untuk periodic path planning dengan adaptive rate
+        self.planning_timer = self.create_timer(0.5, self.timer_callback)
+        self.last_planning_time = 0
+        
+        # Parameters untuk dynamic waypoint adjustment
+        self.declare_parameter('waypoint_spacing', self.waypoint_spacing)
+        self.declare_parameter('enable_densification', self.enable_waypoint_densification)
+        
+        self.get_logger().info("Enhanced A* Path Planner with Dense Waypoints initialized")
+    
+    def update_parameters(self):
+        """Update parameters from ROS2 parameter server"""
+        self.waypoint_spacing = self.get_parameter('waypoint_spacing').value
+        self.enable_waypoint_densification = self.get_parameter('enable_densification').value
+    
+    def timer_callback(self):
+        """Timer callback dengan adaptive planning rate"""
+        current_time = time.time()
+        
+        # Update parameters
+        self.update_parameters()
+        
+        # Adaptive planning rate - slower when no significant changes
+        if (current_time - self.last_planning_time < 0.3):
+            return
+            
+        if (self.current_goal is not None and 
+            self.costmap is not None and 
+            not self.is_planning):
+            
+            # Check if robot moved significantly
+            robot_pose = self.get_robot_pose()
+            if robot_pose and self.should_replan(robot_pose):
+                self.trigger_planning()
+    
+    def should_replan(self, robot_pose):
+        """Check if replanning is needed based on robot movement"""
+        if self.last_robot_position is None:
+            return True
+        
+        dx = robot_pose.pose.position.x - self.last_robot_position[0]
+        dy = robot_pose.pose.position.y - self.last_robot_position[1]
+        distance_moved = np.sqrt(dx*dx + dy*dy)
+        
+        return distance_moved > self.replan_threshold
+    
+    def trigger_planning(self):
+        """Trigger path planning dalam thread terpisah"""
+        def planning_worker():
+            try:
+                self.plan_path()
+            except Exception as e:
+                self.get_logger().error(f"Planning thread error: {e}")
+        
+        # Start planning thread with higher priority
+        thread = threading.Thread(target=planning_worker, daemon=True)
+        thread.start()
+    
+    def costmap_callback(self, msg):
+        """Callback untuk menerima costmap dengan caching"""
+        # Simple hash check untuk avoid unnecessary processing
+        msg_hash = hash((msg.header.stamp.sec, len(msg.data)))
+        if msg_hash == self.costmap_hash:
+            return
+            
+        self.costmap = msg
+        self.costmap_hash = msg_hash
+        
+        # Convert to numpy array untuk faster access
+        if len(msg.data) > 0:
+            self.costmap_data = np.array(msg.data, dtype=np.int8).reshape(
+                msg.info.height, msg.info.width)
+        else:
+            self.costmap_data = None
+        
+        # Clear cache karena costmap berubah
+        self.path_cache.clear()
+    
+    def goal_callback(self, msg):
+        """Callback untuk menerima goal pose dengan goal validation"""
+        with self.planning_lock:
+            # Check if goal is significantly different
+            if self.current_goal is not None:
+                dx = msg.pose.position.x - self.current_goal.pose.position.x
+                dy = msg.pose.position.y - self.current_goal.pose.position.y
+                if np.sqrt(dx*dx + dy*dy) < self.goal_tolerance:
+                    return  # Goal tidak berubah signifikan
+            
+            self.current_goal = msg
+            self.is_planning = False
+            # Clear cache untuk goal baru
+            self.path_cache.clear()
+        
+        self.get_logger().info(f"New goal: [{msg.pose.position.x:.2f}, {msg.pose.position.y:.2f}]")
+        
+        # Immediate planning untuk responsivitas
+        if self.costmap is not None:
+            self.trigger_planning()
+    
+    def get_robot_pose(self):
+        """Mendapatkan pose robot dengan caching"""
+        try:
+            transform = self.tf_buffer.lookup_transform(
+                self.map_frame,
+                self.robot_frame,
+                rclpy.time.Time(),
+                timeout=rclpy.duration.Duration(seconds=0.1)  # Reduced timeout
+            )
+            
+            pose = PoseStamped()
+            pose.header.frame_id = self.map_frame
+            pose.header.stamp = self.get_clock().now().to_msg()
+            pose.pose.position.x = transform.transform.translation.x
+            pose.pose.position.y = transform.transform.translation.y
+            pose.pose.position.z = transform.transform.translation.z
+            pose.pose.orientation = transform.transform.rotation
+            
+            # Update cached position
+            self.last_robot_position = (pose.pose.position.x, pose.pose.position.y)
+            
+            return pose
+            
+        except Exception as e:
+            self.get_logger().debug(f"TF lookup failed: {e}")
+            return None
+    
+    def world_to_grid(self, x, y):
+        """Konversi koordinat world ke grid (optimized)"""
+        if self.costmap is None:
+            return None, None
+        
+        info = self.costmap.info
+        grid_x = int((x - info.origin.position.x) / info.resolution)
+        grid_y = int((y - info.origin.position.y) / info.resolution)
+        
+        return grid_x, grid_y
+    
+    def grid_to_world(self, grid_x, grid_y):
+        """Konversi koordinat grid ke world (optimized)"""
+        if self.costmap is None:
+            return None, None
+        
+        info = self.costmap.info
+        x = grid_x * info.resolution + info.origin.position.x
+        y = grid_y * info.resolution + info.origin.position.y
+        
+        return x, y
+    
+    def is_valid_cell(self, x, y, allow_start_in_obstacle=False):
+        """Cek validitas cell menggunakan numpy array untuk speed"""
+        if (x < 0 or x >= self.costmap.info.width or 
+            y < 0 or y >= self.costmap.info.height):
+            return False
+        
+        if self.costmap_data is None:
+            return False
+        
+        cost = self.costmap_data[y, x]  # Numpy array access
+        
+        if allow_start_in_obstacle:
+            return cost >= 0
+        
+        return cost >= 0 and cost < 80
+    
+    def find_nearest_free_cell(self, start_x, start_y, max_search_radius=8):
+        """Optimized nearest free cell search"""
+        if self.is_valid_cell(start_x, start_y):
+            return start_x, start_y
+        
+        # BFS untuk cari cell terdekat (lebih efisien dari spiral)
+        queue = deque([(start_x, start_y, 0)])
+        visited = {(start_x, start_y)}
+        
+        while queue:
+            x, y, dist = queue.popleft()
+            
+            if dist > max_search_radius:
+                break
+            
+            if self.is_valid_cell(x, y):
+                if dist > 0:  # Not the original position
+                    self.get_logger().info(f"Found free cell at distance {dist}")
+                    return x, y
+            
+            # Add neighbors
+            for dx, dy, _ in self.directions:
+                nx, ny = x + dx, y + dy
+                if (nx, ny) not in visited:
+                    visited.add((nx, ny))
+                    queue.append((nx, ny, dist + 1))
+        
+        self.get_logger().warn("No free cell found near robot position")
+        return start_x, start_y
+    
+    def heuristic(self, a, b):
+        """Optimized heuristic function"""
+        dx = a[0] - b[0]
+        dy = a[1] - b[1]
+        return np.sqrt(dx*dx + dy*dy)
+    
+    def get_neighbors(self, node, is_start_node=False):
+        """Optimized neighbor generation"""
+        x, y = node
+        neighbors = []
+        
+        for dx, dy, cost in self.directions:
+            nx, ny = x + dx, y + dy
+            
+            if self.is_valid_cell(nx, ny, allow_start_in_obstacle=is_start_node):
+                neighbors.append(((nx, ny), cost))
+        
+        return neighbors
+    
+    def astar_search(self, start, goal):
+        """Optimized A* dengan early termination dan better data structures"""
+        if start == goal:
+            return [start]
+        
+        # Cache check
+        cache_key = (start, goal, self.costmap_hash)
+        if cache_key in self.path_cache:
+            self.get_logger().debug("Using cached path")
+            return self.path_cache[cache_key]
+        
+        self.get_logger().info(f"A* search: {start} -> {goal}")
+        
+        if not self.is_valid_cell(goal[0], goal[1]):
+            self.get_logger().warn("Goal is invalid")
+            return None
+        
+        # Data structures optimasi
+        open_set = [(0, 0, start)]
+        open_dict = {start: 0}  # node -> f_score untuk faster lookup
+        closed_set = set()
+        came_from = {}
+        g_score = {start: 0}
+        
+        nodes_explored = 0
+        start_time = time.time()
+        
+        while open_set and nodes_explored < self.max_nodes:
+            # Timeout check
+            if time.time() - start_time > self.max_planning_time:
+                self.get_logger().warn("Planning timeout")
+                break
+            
+            current_f, current_g, current = heapq.heappop(open_set)
+            
+            # Remove dari open_dict
+            if current in open_dict and open_dict[current] > current_f:
+                continue  # This is an outdated entry
+            open_dict.pop(current, None)
+            
+            if current == goal:
+                # Reconstruct path
+                path = []
+                while current in came_from:
+                    path.append(current)
+                    current = came_from[current]
+                path.append(start)
+                path.reverse()
+                
+                # Cache successful path
+                self.path_cache[cache_key] = path
+                return path
+            
+            closed_set.add(current)
+            nodes_explored += 1
+            
+            # Explore neighbors
+            is_start_node = (current == start)
+            for neighbor, move_cost in self.get_neighbors(current, is_start_node):
+                if neighbor in closed_set:
+                    continue
+                
+                tentative_g = current_g + move_cost
+                
+                # Obstacle penalty
+                if not self.is_valid_cell(current[0], current[1]):
+                    tentative_g += 3  # Reduced penalty
+                
+                if neighbor not in g_score or tentative_g < g_score[neighbor]:
+                    came_from[neighbor] = current
+                    g_score[neighbor] = tentative_g
+                    f_score = tentative_g + self.heuristic(neighbor, goal)
+                    
+                    # Update open set efficiently
+                    if neighbor not in open_dict or f_score < open_dict[neighbor]:
+                        heapq.heappush(open_set, (f_score, tentative_g, neighbor))
+                        open_dict[neighbor] = f_score
+        
+        self.get_logger().warn(f"No path found ({nodes_explored} nodes)")
+        return None
+    
+    def smooth_path(self, path):
+        """Enhanced path smoothing dengan angle consideration"""
+        if len(path) <= 2:
+            return path
+        
+        smoothed = [path[0]]
+        i = 1
+        
+        while i < len(path) - 1:
+            current = smoothed[-1]
+            furthest = i
+            
+            # Look ahead dengan angle check
+            for j in range(i + 1, min(i + 10, len(path))):  # Limit lookahead
+                if self.line_of_sight(current, path[j]):
+                    # Check angle change - avoid sharp turns
+                    if len(smoothed) >= 2:
+                        prev_vec = np.array(current) - np.array(smoothed[-2])
+                        curr_vec = np.array(path[j]) - np.array(current)
+                        if np.linalg.norm(prev_vec) > 0 and np.linalg.norm(curr_vec) > 0:
+                            cos_angle = np.dot(prev_vec, curr_vec) / (np.linalg.norm(prev_vec) * np.linalg.norm(curr_vec))
+                            if cos_angle < -0.5:  # Angle > 120 degrees
+                                break
+                    furthest = j
+                else:
+                    break
+            
+            smoothed.append(path[furthest])
+            i = furthest if furthest > i else i + 1
+        
+        if smoothed[-1] != path[-1]:
+            smoothed.append(path[-1])
+        
+        return smoothed
+    
+    def line_of_sight(self, p1, p2):
+        """Optimized line of sight check"""
+        x0, y0 = p1
+        x1, y1 = p2
+        
+        dx = abs(x1 - x0)
+        dy = abs(y1 - y0)
+        
+        if dx == 0 and dy == 0:
+            return True
+        
+        # Simple case optimization
+        if dx <= 1 and dy <= 1:
+            return self.is_valid_cell(x1, y1)
+        
+        # Bresenham dengan early termination
+        steps = max(dx, dy)
+        if steps > 20:  # Limit check distance untuk performance
+            return False
+            
+        x_inc = (x1 - x0) / steps
+        y_inc = (y1 - y0) / steps
+        
+        for i in range(1, steps):  # Skip start point
+            x = int(x0 + i * x_inc)
+            y = int(y0 + i * y_inc)
+            if not self.is_valid_cell(x, y):
+                return False
+        
+        return True
+    
+    # NEW FUNCTION: Densify waypoints
+    def densify_waypoints(self, path_world):
+        """
+        Menambahkan waypoint tambahan di antara waypoint yang sudah ada
+        untuk membuat path lebih rapat
+        
+        Args:
+            path_world: List of (x, y) world coordinates
+            
+        Returns:
+            List of densified (x, y) world coordinates
+        """
+        if not self.enable_waypoint_densification or len(path_world) <= 1:
+            return path_world
+        
+        densified_path = []
+        densified_path.append(path_world[0])  # Add start point
+        
+        for i in range(len(path_world) - 1):
+            current_point = path_world[i]
+            next_point = path_world[i + 1]
+            
+            # Calculate distance between current and next waypoint
+            dx = next_point[0] - current_point[0]
+            dy = next_point[1] - current_point[1]
+            distance = math.sqrt(dx*dx + dy*dy)
+            
+            # If distance is larger than max_waypoint_spacing, add intermediate points
+            if distance > self.max_waypoint_spacing:
+                # Calculate number of intermediate points needed
+                num_intermediate = max(1, int(distance / self.waypoint_spacing))
+                
+                # Limit to avoid too many points
+                num_intermediate = min(num_intermediate, 20)
+                
+                # Add intermediate waypoints
+                for j in range(1, num_intermediate + 1):
+                    ratio = j / (num_intermediate + 1)
+                    intermediate_x = current_point[0] + ratio * dx
+                    intermediate_y = current_point[1] + ratio * dy
+                    
+                    # Validate that intermediate point is not too close to existing points
+                    last_point = densified_path[-1]
+                    dist_to_last = math.sqrt(
+                        (intermediate_x - last_point[0])**2 + 
+                        (intermediate_y - last_point[1])**2
+                    )
+                    
+                    if dist_to_last >= self.min_waypoint_spacing:
+                        densified_path.append((intermediate_x, intermediate_y))
+            
+            # Add next original waypoint
+            densified_path.append(next_point)
+        
+        self.get_logger().info(f"Densified path: {len(path_world)} -> {len(densified_path)} waypoints")
+        return densified_path
+    
+    # NEW FUNCTION: Adaptive waypoint spacing based on curvature
+    def adaptive_densify_waypoints(self, path_world):
+        """
+        Advanced densification yang mempertimbangkan kelengkungan path
+        Menambah lebih banyak waypoint di area yang memiliki curvature tinggi
+        """
+        if not self.enable_waypoint_densification or len(path_world) <= 2:
+            return path_world
+        
+        densified_path = []
+        densified_path.append(path_world[0])
+        
+        for i in range(len(path_world) - 1):
+            current_point = path_world[i]
+            next_point = path_world[i + 1]
+            
+            # Calculate base distance
+            dx = next_point[0] - current_point[0]
+            dy = next_point[1] - current_point[1]
+            distance = math.sqrt(dx*dx + dy*dy)
+            
+            # Calculate curvature factor if we have enough points
+            curvature_factor = 1.0
+            if i > 0 and i < len(path_world) - 2:
+                curvature_factor = self.calculate_curvature_factor(
+                    path_world[i-1], current_point, next_point, path_world[i+1]
+                )
+            
+            # Adaptive spacing based on curvature
+            adaptive_spacing = self.waypoint_spacing / curvature_factor
+            adaptive_spacing = max(self.min_waypoint_spacing, 
+                                 min(adaptive_spacing, self.max_waypoint_spacing))
+            
+            if distance > adaptive_spacing:
+                num_intermediate = max(1, int(distance / adaptive_spacing))
+                num_intermediate = min(num_intermediate, 25)  # Increased limit for curves
+                
+                for j in range(1, num_intermediate + 1):
+                    ratio = j / (num_intermediate + 1)
+                    intermediate_x = current_point[0] + ratio * dx
+                    intermediate_y = current_point[1] + ratio * dy
+                    
+                    # Validate spacing
+                    last_point = densified_path[-1]
+                    dist_to_last = math.sqrt(
+                        (intermediate_x - last_point[0])**2 + 
+                        (intermediate_y - last_point[1])**2
+                    )
+                    
+                    if dist_to_last >= self.min_waypoint_spacing:
+                        densified_path.append((intermediate_x, intermediate_y))
+            
+            densified_path.append(next_point)
+        
+        self.get_logger().info(f"Adaptive densified path: {len(path_world)} -> {len(densified_path)} waypoints")
+        return densified_path
+    
+    def calculate_curvature_factor(self, p1, p2, p3, p4):
+        """
+        Menghitung faktor kelengkungan untuk menentukan kepadatan waypoint
+        Returns factor > 1 untuk area dengan curvature tinggi
+        """
+        try:
+            # Calculate vectors
+            v1 = np.array([p2[0] - p1[0], p2[1] - p1[1]])
+            v2 = np.array([p3[0] - p2[0], p3[1] - p2[1]])
+            v3 = np.array([p4[0] - p3[0], p4[1] - p3[1]])
+            
+            # Normalize vectors
+            v1_norm = np.linalg.norm(v1)
+            v2_norm = np.linalg.norm(v2)
+            v3_norm = np.linalg.norm(v3)
+            
+            if v1_norm < 1e-6 or v2_norm < 1e-6 or v3_norm < 1e-6:
+                return 1.0
+            
+            v1 = v1 / v1_norm
+            v2 = v2 / v2_norm
+            v3 = v3 / v3_norm
+            
+            # Calculate angle changes
+            dot1 = np.clip(np.dot(v1, v2), -1.0, 1.0)
+            dot2 = np.clip(np.dot(v2, v3), -1.0, 1.0)
+            
+            angle1 = math.acos(abs(dot1))
+            angle2 = math.acos(abs(dot2))
+            
+            # Average angle change
+            avg_angle_change = (angle1 + angle2) / 2.0
+            
+            # Convert to curvature factor (higher for sharper turns)
+            curvature_factor = 1.0 + 2.0 * (avg_angle_change / math.pi)
+            
+            return min(curvature_factor, 3.0)  # Cap the factor
+            
+        except:
+            return 1.0
+    
+    def plan_path(self):
+        """Main planning function dengan enhanced error handling dan waypoint densification"""
+        with self.planning_lock:
+            if self.is_planning:
+                return
+            
+            if self.current_goal is None or self.costmap is None:
+                return
+            
+            self.is_planning = True
+            self.planning_count += 1
+            current_planning_id = self.planning_count
+        
+        try:
+            start_time = time.time()
+            self.last_planning_time = start_time
+            
+            robot_pose = self.get_robot_pose()
+            if robot_pose is None:
+                self.get_logger().warn("Cannot get robot pose")
+                return
+            
+            local_goal = self.current_goal
+            
+            # Convert coordinates
+            start_x, start_y = self.world_to_grid(
+                robot_pose.pose.position.x,
+                robot_pose.pose.position.y
+            )
+            
+            goal_x, goal_y = self.world_to_grid(
+                local_goal.pose.position.x,
+                local_goal.pose.position.y
+            )
+            
+            if None in [start_x, start_y, goal_x, goal_y]:
+                self.get_logger().warn("Invalid coordinates")
+                return
+            
+            start_grid = (start_x, start_y)
+            goal_grid = (goal_x, goal_y)
+            
+            # Quick distance check
+            distance = self.heuristic(start_grid, goal_grid)
+            if distance < 2:  # Very close to goal
+                self.publish_single_point_path(local_goal)
+                return
+            
+            self.get_logger().info(f"Planning #{current_planning_id}: distance={distance:.1f}")
+            
+            # A* search
+            path_grid = self.astar_search(start_grid, goal_grid)
+            
+            if path_grid is None:
+                self.get_logger().warn("No path found")
+                if self.last_successful_path:
+                    self.get_logger().info("Keeping last path")
+                else:
+                    self.publish_empty_path()
+                return
+            
+            # Smooth path
+            path_grid = self.smooth_path(path_grid)
+            
+            # Convert to world coordinates for densification
+            path_world = []
+            for grid_point in path_grid:
+                world_x, world_y = self.grid_to_world(grid_point[0], grid_point[1])
+                if world_x is not None and world_y is not None:
+                    path_world.append((world_x, world_y))
+            
+            # NEW: Densify waypoints
+            if len(path_world) > 1:
+                # Choose between basic or adaptive densification
+                if len(path_world) >= 4:
+                    path_world = self.adaptive_densify_waypoints(path_world)
+                else:
+                    path_world = self.densify_waypoints(path_world)
+            
+            self.last_successful_path = path_world
+            
+            # Publish
+            self.publish_path_from_world_coords(path_world, local_goal.header.frame_id)
+            
+            planning_time = time.time() - start_time
+            self.get_logger().info(
+                f"Planning #{current_planning_id} SUCCESS: {planning_time:.3f}s, "
+                f"{len(path_world)} waypoints (spacing: {self.waypoint_spacing:.2f}m)"
+            )
+            
+        except Exception as e:
+            self.get_logger().error(f"Planning error: {e}")
+            
+        finally:
+            with self.planning_lock:
+                self.is_planning = False
+    
+    def publish_path_from_world_coords(self, path_world, frame_id=None):
+        """
+        Publish path dari world coordinates (untuk hasil densification)
+        """
+        if not path_world:
+            return
+        
+        if frame_id is None:
+            frame_id = self.map_frame
+        
+        path_msg = Path()
+        path_msg.header.frame_id = frame_id
+        path_msg.header.stamp = self.get_clock().now().to_msg()
+        path_msg.poses = []
+        
+        for i, (world_x, world_y) in enumerate(path_world):
+            pose_stamped = PoseStamped()
+            pose_stamped.header.frame_id = frame_id
+            pose_stamped.header.stamp = path_msg.header.stamp
+            
+            pose_stamped.pose.position.x = world_x
+            pose_stamped.pose.position.y = world_y
+            pose_stamped.pose.position.z = 0.0
+            
+            # Orientation calculation
+            if i < len(path_world) - 1:
+                next_x, next_y = path_world[i + 1]
+                dx = next_x - world_x
+                dy = next_y - world_y
+                dist_sq = dx*dx + dy*dy
+                if dist_sq > 1e-12:  # Avoid division by zero
+                    yaw = np.arctan2(dy, dx)
+                    q = quaternion_from_euler(0, 0, yaw)
+                    pose_stamped.pose.orientation.x = q[0]
+                    pose_stamped.pose.orientation.y = q[1]
+                    pose_stamped.pose.orientation.z = q[2]
+                    pose_stamped.pose.orientation.w = q[3]
+                else:
+                    pose_stamped.pose.orientation.w = 1.0
+            else:
+                # Use goal orientation
+                if self.current_goal:
+                    pose_stamped.pose.orientation = self.current_goal.pose.orientation
+                else:
+                    pose_stamped.pose.orientation.w = 1.0
+            
+            path_msg.poses.append(pose_stamped)
+        
+        if len(path_msg.poses) > 0:
+            self.path_pub.publish(path_msg)
+            self.get_logger().debug(f"Published {len(path_msg.poses)} poses")
+    
+    def publish_path(self, path_grid, frame_id=None):
+        """Optimized path publishing (legacy method, kept for compatibility)"""
+        if not path_grid:
+            return
+        
+        if frame_id is None:
+            frame_id = self.map_frame
+        
+        path_msg = Path()
+        path_msg.header.frame_id = frame_id
+        path_msg.header.stamp = self.get_clock().now().to_msg()
+        
+        # Pre-allocate poses list
+        path_msg.poses = []
+        
+        for i, grid_point in enumerate(path_grid):
+            world_x, world_y = self.grid_to_world(grid_point[0], grid_point[1])
+            
+            if world_x is not None and world_y is not None:
+                pose_stamped = PoseStamped()
+                pose_stamped.header.frame_id = frame_id
+                pose_stamped.header.stamp = path_msg.header.stamp
+                
+                pose_stamped.pose.position.x = world_x
+                pose_stamped.pose.position.y = world_y
+                pose_stamped.pose.position.z = 0.0
+                
+                # Orientation calculation
+                if i < len(path_grid) - 1:
+                    next_point = path_grid[i + 1]
+                    next_x, next_y = self.grid_to_world(next_point[0], next_point[1])
+                    if next_x is not None and next_y is not None:
+                        dx = next_x - world_x
+                        dy = next_y - world_y
+                        dist_sq = dx*dx + dy*dy
+                        if dist_sq > 1e-12:  # Avoid division by zero
+                            yaw = np.arctan2(dy, dx)
+                            q = quaternion_from_euler(0, 0, yaw)
+                            pose_stamped.pose.orientation.x = q[0]
+                            pose_stamped.pose.orientation.y = q[1]
+                            pose_stamped.pose.orientation.z = q[2]
+                            pose_stamped.pose.orientation.w = q[3]
+                        else:
+                            pose_stamped.pose.orientation.w = 1.0
+                    else:
+                        pose_stamped.pose.orientation.w = 1.0
+                else:
+                    # Use goal orientation
+                    if self.current_goal:
+                        pose_stamped.pose.orientation = self.current_goal.pose.orientation
+                    else:
+                        pose_stamped.pose.orientation.w = 1.0
+                
+                path_msg.poses.append(pose_stamped)
+        
+        if len(path_msg.poses) > 0:
+            self.path_pub.publish(path_msg)
+            self.get_logger().debug(f"Published {len(path_msg.poses)} poses")
+    
+    def publish_empty_path(self):
+        """Publish empty path"""
+        path_msg = Path()
+        path_msg.header.frame_id = self.map_frame
+        path_msg.header.stamp = self.get_clock().now().to_msg()
+        self.path_pub.publish(path_msg)
+        self.get_logger().debug("Published empty path")
+    
+    def publish_single_point_path(self, goal):
+        """Publish single point path"""
+        path_msg = Path()
+        path_msg.header.frame_id = goal.header.frame_id
+        path_msg.header.stamp = self.get_clock().now().to_msg()
+        
+        pose_stamped = PoseStamped()
+        pose_stamped.header = goal.header
+        pose_stamped.pose = goal.pose
+        path_msg.poses.append(pose_stamped)
+        
+        self.path_pub.publish(path_msg)
+        self.get_logger().info("Published single point path")
+    
+    # NEW: Additional utility functions for waypoint management
+    def set_waypoint_spacing(self, spacing):
+        """Dynamically set waypoint spacing"""
+        self.waypoint_spacing = max(self.min_waypoint_spacing, min(spacing, self.max_waypoint_spacing))
+        self.get_logger().info(f"Waypoint spacing set to: {self.waypoint_spacing:.2f}m")
+    
+    def enable_densification(self, enable=True):
+        """Enable/disable waypoint densification"""
+        self.enable_waypoint_densification = enable
+        self.get_logger().info(f"Waypoint densification: {'enabled' if enable else 'disabled'}")
+    
+    def get_path_statistics(self, path_world):
+        """Calculate and return path statistics"""
+        if len(path_world) < 2:
+            return {}
+        
+        total_distance = 0.0
+        min_spacing = float('inf')
+        max_spacing = 0.0
+        
+        for i in range(len(path_world) - 1):
+            dx = path_world[i+1][0] - path_world[i][0]
+            dy = path_world[i+1][1] - path_world[i][1]
+            distance = math.sqrt(dx*dx + dy*dy)
+            
+            total_distance += distance
+            min_spacing = min(min_spacing, distance)
+            max_spacing = max(max_spacing, distance)
+        
+        avg_spacing = total_distance / (len(path_world) - 1) if len(path_world) > 1 else 0
+        
+        return {
+            'total_waypoints': len(path_world),
+            'total_distance': total_distance,
+            'average_spacing': avg_spacing,
+            'min_spacing': min_spacing,
+            'max_spacing': max_spacing
+        }
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    
+    try:
+        planner = AStarPathPlanner()
+        
+        # Multi-threaded executor untuk better performance
+        executor = rclpy.executors.MultiThreadedExecutor(num_threads=2)
+        executor.add_node(planner)
+        
+        planner.get_logger().info("Enhanced A* Path Planner with Dense Waypoints ready!")
+        planner.get_logger().info(f"Default waypoint spacing: {planner.waypoint_spacing:.2f}m")
+        planner.get_logger().info(f"Waypoint range: {planner.min_waypoint_spacing:.2f}m - {planner.max_waypoint_spacing:.2f}m")
+        
+        executor.spin()
+        
+    except KeyboardInterrupt:
+        pass
+    except Exception as e:
+        if 'planner' in locals():
+            planner.get_logger().error(f"Main error: {e}")
+    finally:
+        if 'planner' in locals():
+            try:
+                planner.destroy_node()
+            except:
+                pass
+        try:
+            rclpy.shutdown()
+        except:
+            pass
+
+
+if __name__ == '__main__':
+    main()

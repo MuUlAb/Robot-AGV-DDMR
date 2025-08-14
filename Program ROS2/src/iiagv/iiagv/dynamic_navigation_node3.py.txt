@@ -1,0 +1,821 @@
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from nav_msgs.msg import Odometry, Path
+from geometry_msgs.msg import Twist, PoseStamped
+from std_msgs.msg import Bool, String
+import numpy as np
+import math
+from typing import List, Tuple, Optional
+from dataclasses import dataclass
+from enum import Enum
+
+class NavigationState(Enum):
+    """Navigation state enumeration for better type safety"""
+    IDLE = "IDLE"
+    ALIGNING = "ALIGNING" 
+    FOLLOWING = "FOLLOWING"
+    AT_GOAL = "AT_GOAL"
+    FINISHED = "FINISHED"  # New state for completed navigation
+
+@dataclass
+class RobotState:
+    """Cached robot state to avoid repeated calculations"""
+    position: Tuple[float, float] = (0.0, 0.0)
+    heading: float = 0.0
+    linear_velocity: float = 0.0
+    angular_velocity: float = 0.0
+    timestamp: float = 0.0
+    
+    def is_valid(self, current_time: float, max_age: float = 0.1) -> bool:
+        """Check if cached state is still valid"""
+        return (current_time - self.timestamp) < max_age
+
+@dataclass 
+class PathCache:
+    """Cached path calculations to avoid redundant computations"""
+    path_id: int = 0
+    total_length: float = 0.0
+    waypoint_distances: List[float] = None
+    cumulative_distances: List[float] = None
+    
+    def __post_init__(self):
+        if self.waypoint_distances is None:
+            self.waypoint_distances = []
+        if self.cumulative_distances is None:
+            self.cumulative_distances = []
+
+class DynamicNavigationNode(Node):
+    def __init__(self):
+        super().__init__('dynamic_navigation_node')
+        
+        # Initialize parameters with optimized defaults
+        self._init_parameters()
+        
+        # Initialize state variables
+        self.current_pose = None
+        self.current_velocity = None
+        self.planned_path = None
+        self.selected_lane = 0
+        
+        # Cached states for efficiency
+        self.robot_state_cache = RobotState()
+        self.path_cache = PathCache()
+        self.last_path_hash = 0
+        
+        # Control state - use dataclass for better memory layout
+        self.previous_angular_error = 0.0
+        self.integral_angular_error = 0.0
+        self.last_time = None
+        
+        # Smoothing variables - pre-allocate to avoid repeated allocation
+        self.previous_target_heading = None
+        self.previous_linear_vel = 0.0
+        self.previous_angular_vel = 0.0
+        
+        # Goal handling state - FIXED: Initialize with proper types
+        self.goal_reached = False
+        self.goal_reached_time = None  # Will store rclpy.time.Time object
+        self.is_at_goal = False
+        self.force_stop = False
+        
+        # Navigation completion state - FIXED: Initialize with proper types
+        self.navigation_finished = False
+        self.finish_published = False
+        self.finish_confirmation_time_start = None  # Will store rclpy.time.Time object
+        
+        # Navigation state machine with enum
+        self.navigation_state = NavigationState.IDLE
+        self.alignment_start_time = None
+        
+        # Pre-computed constants for efficiency
+        self.half_lanes = self.num_lanes // 2
+        self.lane_offsets = np.array([(i - self.half_lanes) * self.lane_angular_spacing 
+                                     for i in range(self.num_lanes)])
+        
+        # Create subscribers with optimized QoS
+        self._init_communication()
+        
+        # Create timer with adaptive frequency
+        self.timer_period = 0.1  # 10 Hz base frequency
+        self.timer = self.create_timer(self.timer_period, self.navigation_callback)
+        
+        self.get_logger().info(f'Enhanced Navigation Node initialized - {self.num_lanes} lanes, 10Hz control')
+        self.get_logger().info(f'Alignment speeds: Base={self.alignment_angular_vel:.1f}, Max={self.max_alignment_angular_vel:.1f} rad/s')
+        self.get_logger().info('Added finish status publisher for navigation completion')
+    
+    def _init_parameters(self):
+        """Initialize all parameters - grouped for better cache locality"""
+        # Lane configuration
+        self.declare_parameter('num_lanes', 11)
+        self.declare_parameter('lane_angular_spacing', 10.0)  # degrees
+        
+        # Velocity limits
+        self.declare_parameter('max_linear_velocity', 0.5)  # m/s
+        self.declare_parameter('max_angular_velocity', 2.0)  # rad/s
+        
+        # PID Controller parameters - optimized gains
+        self.declare_parameter('angular_kp', 1.2)
+        self.declare_parameter('angular_ki', 0.03)
+        self.declare_parameter('angular_kd', 0.2)
+        self.declare_parameter('velocity_damping_factor', 0.3)
+        
+        # Path following parameters
+        self.declare_parameter('lookahead_distance', 1.2)
+        self.declare_parameter('dead_zone_angle', 0.1)
+        self.declare_parameter('path_lookahead_distance', 1.0)
+        self.declare_parameter('min_lookahead_distance', 0.3)
+        
+        # Alignment parameters - faster rotation
+        self.declare_parameter('initial_alignment_threshold', 0.5)
+        self.declare_parameter('alignment_angular_velocity', 1.0)
+        self.declare_parameter('max_alignment_angular_velocity', 1.5)
+        self.declare_parameter('min_alignment_angular_velocity', 0.4)
+        self.declare_parameter('min_path_length_for_alignment', 0.2)
+        
+        # Goal handling parameters
+        self.declare_parameter('goal_position_tolerance', 0.15)
+        self.declare_parameter('goal_orientation_tolerance', 0.3)
+        self.declare_parameter('goal_velocity_tolerance', 0.15)
+        self.declare_parameter('goal_stop_time', 1.0)
+        self.declare_parameter('ignore_goal_orientation', True)
+        self.declare_parameter('pre_stop_distance', 0.2)
+        
+        # Finish confirmation parameters - FIXED: Better validation
+        self.declare_parameter('finish_confirmation_time', 2.0)  # seconds to confirm finish
+        self.declare_parameter('finish_velocity_threshold', 0.05)  # m/s max velocity for finish
+        
+        # Smoothing parameters
+        self.declare_parameter('heading_change_limit', 0.3)
+        self.declare_parameter('velocity_smooth_factor', 0.7)
+        
+        # Get all parameters at once
+        self.num_lanes = self.get_parameter('num_lanes').value
+        self.lane_angular_spacing = math.radians(self.get_parameter('lane_angular_spacing').value)
+        self.lookahead_distance = self.get_parameter('lookahead_distance').value
+        self.max_linear_vel = self.get_parameter('max_linear_velocity').value
+        self.max_angular_vel = self.get_parameter('max_angular_velocity').value
+        
+        self.angular_kp = self.get_parameter('angular_kp').value
+        self.angular_ki = self.get_parameter('angular_ki').value
+        self.angular_kd = self.get_parameter('angular_kd').value
+        self.damping_factor = self.get_parameter('velocity_damping_factor').value
+        
+        self.dead_zone = self.get_parameter('dead_zone_angle').value
+        self.path_lookahead = self.get_parameter('path_lookahead_distance').value
+        self.min_lookahead = self.get_parameter('min_lookahead_distance').value
+        
+        self.alignment_threshold = self.get_parameter('initial_alignment_threshold').value
+        self.alignment_angular_vel = self.get_parameter('alignment_angular_velocity').value
+        self.max_alignment_angular_vel = self.get_parameter('max_alignment_angular_velocity').value
+        self.min_alignment_angular_vel = self.get_parameter('min_alignment_angular_velocity').value
+        self.min_path_length = self.get_parameter('min_path_length_for_alignment').value
+        
+        self.goal_pos_tol = self.get_parameter('goal_position_tolerance').value
+        self.goal_orient_tol = self.get_parameter('goal_orientation_tolerance').value
+        self.goal_vel_tol = self.get_parameter('goal_velocity_tolerance').value
+        self.goal_stop_time = self.get_parameter('goal_stop_time').value
+        self.ignore_goal_orientation = self.get_parameter('ignore_goal_orientation').value
+        self.pre_stop_distance = self.get_parameter('pre_stop_distance').value
+        
+        # FIXED: Better parameter validation and type checking
+        finish_confirm_param = self.get_parameter('finish_confirmation_time').value
+        finish_vel_param = self.get_parameter('finish_velocity_threshold').value
+        
+        # Validate and set with proper defaults
+        if finish_confirm_param is None or not isinstance(finish_confirm_param, (int, float)):
+            self.finish_confirmation_time_duration = 2.0
+            self.get_logger().warn('finish_confirmation_time was invalid, set to default 2.0s')
+        else:
+            self.finish_confirmation_time_duration = float(finish_confirm_param)
+        
+        if finish_vel_param is None or not isinstance(finish_vel_param, (int, float)):
+            self.finish_velocity_threshold = 0.05
+            self.get_logger().warn('finish_velocity_threshold was invalid, set to default 0.05 m/s')
+        else:
+            self.finish_velocity_threshold = float(finish_vel_param)
+        
+        self.heading_change_limit = self.get_parameter('heading_change_limit').value
+        self.velocity_smooth_factor = self.get_parameter('velocity_smooth_factor').value
+    
+    def _init_communication(self):
+        """Initialize ROS communication with optimized QoS"""
+        from rclpy.qos import QoSProfile, ReliabilityPolicy, HistoryPolicy
+        
+        # Optimized QoS for high-frequency odometry
+        odom_qos = QoSProfile(
+            reliability=ReliabilityPolicy.BEST_EFFORT,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1  # Only keep latest odometry
+        )
+        
+        # Reliable QoS for path updates
+        path_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=1
+        )
+        
+        # Reliable QoS for finish status - important messages
+        finish_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=5  # Keep multiple finish messages for reliability
+        )
+        
+        # Subscribers
+        self.odom_sub = self.create_subscription(
+            Odometry, '/odometry/compensation', self.odometry_callback, odom_qos)
+        
+        self.path_sub = self.create_subscription(
+            Path, '/planned_path', self.path_callback, path_qos)
+        
+        # Publishers
+        self.cmd_vel_pub = self.create_publisher(Twist, '/cmd_vel', 10)
+        
+        # FIXED: Single finish status publisher with detailed info
+        self.navigation_status_pub = self.create_publisher(String, '/navigation/status', finish_qos)
+        
+        self.get_logger().info('Publisher created: /navigation/status (String) for navigation status updates')
+    
+    def odometry_callback(self, msg: Odometry):
+        """Optimized odometry callback - cache frequently used values"""
+        self.current_pose = msg.pose.pose
+        self.current_velocity = msg.twist.twist
+        
+        # Update cached robot state
+        current_time = self.get_clock().now().nanoseconds / 1e9
+        self.robot_state_cache = RobotState(
+            position=(msg.pose.pose.position.x, msg.pose.pose.position.y),
+            heading=self._quaternion_to_yaw(msg.pose.pose.orientation),
+            linear_velocity=math.sqrt(msg.twist.twist.linear.x**2 + msg.twist.twist.linear.y**2),
+            angular_velocity=msg.twist.twist.angular.z,
+            timestamp=current_time
+        )
+    
+    def path_callback(self, msg: Path):
+        """Optimized path callback with caching"""
+        self.planned_path = msg
+        if len(msg.poses) > 0:
+            # Check if path actually changed using simple hash
+            path_hash = hash((len(msg.poses), 
+                             msg.poses[0].pose.position.x, 
+                             msg.poses[-1].pose.position.x))
+            
+            if path_hash != self.last_path_hash:
+                self.last_path_hash = path_hash
+                self._precompute_path_data(msg)
+                self.reset_navigation_state()
+                self.get_logger().info(f'New path: {len(msg.poses)} waypoints, length: {self.path_cache.total_length:.2f}m')
+    
+    def _precompute_path_data(self, path: Path):
+        """Precompute path distances for efficient lookups"""
+        if len(path.poses) <= 1:
+            return
+        
+        distances = []
+        cumulative = [0.0]
+        total_length = 0.0
+        
+        for i in range(len(path.poses) - 1):
+            p1 = path.poses[i].pose.position
+            p2 = path.poses[i + 1].pose.position
+            
+            dist = math.sqrt((p2.x - p1.x)**2 + (p2.y - p1.y)**2)
+            distances.append(dist)
+            total_length += dist
+            cumulative.append(total_length)
+        
+        self.path_cache = PathCache(
+            path_id=self.last_path_hash,
+            total_length=total_length,
+            waypoint_distances=distances,
+            cumulative_distances=cumulative
+        )
+    
+    def reset_navigation_state(self):
+        """Reset navigation state efficiently"""
+        # Reset control state
+        self.previous_angular_error = 0.0
+        self.integral_angular_error = 0.0
+        self.last_time = None
+        
+        # Reset smoothing
+        self.previous_target_heading = None
+        self.previous_linear_vel = 0.0
+        self.previous_angular_vel = 0.0
+        
+        # Reset goal state
+        self.goal_reached = False
+        self.goal_reached_time = None
+        self.is_at_goal = False
+        self.force_stop = False
+        
+        # FIXED: Reset finish state properly
+        self.navigation_finished = False
+        self.finish_published = False
+        self.finish_confirmation_time_start = None
+        
+        # Reset state machine
+        self.navigation_state = NavigationState.IDLE
+        self.alignment_start_time = None
+    
+    def _check_navigation_finished(self, robot_state: RobotState) -> bool:
+        """FIXED: Check if navigation is truly finished based on multiple criteria"""
+        if not self.goal_reached:
+            return False
+        
+        # Check if robot is stationary
+        if robot_state.linear_velocity > self.finish_velocity_threshold:
+            # Reset confirmation timer if robot is still moving
+            self.finish_confirmation_time_start = None
+            return False
+        
+        # FIXED: Proper time handling with ROS2 time objects
+        if self.goal_reached_time is None:
+            return False
+        
+        try:
+            current_ros_time = self.get_clock().now()
+            
+            # Start confirmation timer when robot first becomes stationary at goal
+            if self.finish_confirmation_time_start is None:
+                self.finish_confirmation_time_start = current_ros_time
+                self.get_logger().info(f'Started finish confirmation timer - robot stationary at goal')
+                return False
+            
+            # Check if enough confirmation time has passed
+            time_since_confirmation_start = (current_ros_time - self.finish_confirmation_time_start).nanoseconds / 1e9
+            if time_since_confirmation_start < self.finish_confirmation_time_duration:
+                return False
+            
+            # Also check time since goal was reached
+            time_at_goal = (current_ros_time - self.goal_reached_time).nanoseconds / 1e9
+            if time_at_goal < self.goal_stop_time:
+                return False
+                
+        except Exception as e:
+            self.get_logger().error(f'Error in time calculation: {e}')
+            # Reset timers on error to prevent stuck states
+            self.finish_confirmation_time_start = None
+            return False
+        
+        # Check final position tolerance
+        distance_to_goal = self._distance_to_goal(robot_state.position)
+        if distance_to_goal > self.goal_pos_tol:
+            self.get_logger().warn(f'Robot moved away from goal: {distance_to_goal:.3f}m > {self.goal_pos_tol:.3f}m')
+            # Reset finish confirmation if robot moved away
+            self.finish_confirmation_time_start = None
+            return False
+        
+        return True
+    
+    def _publish_finish_status(self, robot_state: RobotState):
+        """Publish navigation finish status as single message"""
+        if self.finish_published:
+            return
+        
+        # Publish comprehensive status information
+        distance_to_goal = self._distance_to_goal(robot_state.position)
+        
+        # Create status message with structured format
+        status_msg = String()
+        status_msg.data = (f"FINISHED|"
+                          f"distance:{distance_to_goal:.3f}|"
+                          f"velocity:{robot_state.linear_velocity:.3f}|"
+                          f"path_length:{self.path_cache.total_length:.2f}|"
+                          f"state:{self.navigation_state.value}|"
+                          f"timestamp:{self.get_clock().now().nanoseconds}")
+        
+        self.navigation_status_pub.publish(status_msg)
+        
+        self.finish_published = True
+        self.get_logger().info("🎯 NAVIGATION FINISHED: Published finish status to system")
+        self.get_logger().info(f"📊 Final stats - Distance: {distance_to_goal:.3f}m, "
+                              f"Velocity: {robot_state.linear_velocity:.3f}m/s")
+    
+    def _publish_navigation_status(self, status: str, robot_state: RobotState = None):
+        """Publish general navigation status updates"""
+        try:
+            msg = String()
+            if robot_state:
+                distance_to_goal = self._distance_to_goal(robot_state.position)
+                msg.data = (f"{status}|"
+                           f"distance:{distance_to_goal:.3f}|"
+                           f"velocity:{robot_state.linear_velocity:.3f}|"
+                           f"state:{self.navigation_state.value}|"
+                           f"timestamp:{self.get_clock().now().nanoseconds}")
+            else:
+                msg.data = f"{status}|state:{self.navigation_state.value}|timestamp:{self.get_clock().now().nanoseconds}"
+            
+            self.navigation_status_pub.publish(msg)
+        except Exception as e:
+            self.get_logger().error(f'Error publishing navigation status: {e}')
+    
+    @staticmethod
+    def _quaternion_to_yaw(q) -> float:
+        """Optimized quaternion to yaw conversion"""
+        return math.atan2(2 * (q.w * q.z + q.x * q.y), 
+                         1 - 2 * (q.y * q.y + q.z * q.z))
+    
+    @staticmethod 
+    def _normalize_angle(angle: float) -> float:
+        """Optimized angle normalization using fmod"""
+        angle = math.fmod(angle + math.pi, 2 * math.pi)
+        if angle < 0:
+            angle += 2 * math.pi
+        return angle - math.pi
+    
+    def _get_robot_state(self, current_time: float) -> RobotState:
+        """Get cached robot state or compute if needed"""
+        if self.robot_state_cache.is_valid(current_time):
+            return self.robot_state_cache
+        
+        # Fallback to direct computation if cache is stale
+        if self.current_pose is None:
+            return RobotState()
+        
+        return RobotState(
+            position=(self.current_pose.position.x, self.current_pose.position.y),
+            heading=self._quaternion_to_yaw(self.current_pose.orientation),
+            linear_velocity=self.robot_state_cache.linear_velocity,
+            angular_velocity=self.robot_state_cache.angular_velocity,
+            timestamp=current_time
+        )
+    
+    def _distance_to_goal(self, robot_pos: Tuple[float, float]) -> float:
+        """Optimized distance calculation using cached robot position"""
+        if self.planned_path is None or len(self.planned_path.poses) == 0:
+            return float('inf')
+        
+        goal_pos = self.planned_path.poses[-1].pose.position
+        dx = goal_pos.x - robot_pos[0]
+        dy = goal_pos.y - robot_pos[1]
+        return math.sqrt(dx*dx + dy*dy)
+    
+    def _should_stop_at_goal(self, robot_pos: Tuple[float, float]) -> bool:
+        """Optimized goal detection"""
+        distance = self._distance_to_goal(robot_pos)
+        effective_tolerance = max(self.goal_pos_tol, self.pre_stop_distance)
+        return distance <= effective_tolerance
+    
+    def _get_initial_path_direction(self, robot_pos: Tuple[float, float]) -> Optional[float]:
+        """Optimized initial path direction calculation"""
+        if (self.planned_path is None or len(self.planned_path.poses) < 2):
+            return None
+        
+        target_distance = max(self.min_path_length, 0.5)
+        
+        # Use precomputed distances if available
+        if len(self.path_cache.cumulative_distances) > 1:
+            for i, cum_dist in enumerate(self.path_cache.cumulative_distances):
+                if cum_dist >= target_distance:
+                    target_pos = self.planned_path.poses[i].pose.position
+                    return math.atan2(target_pos.y - robot_pos[1], 
+                                    target_pos.x - robot_pos[0])
+        
+        # Fallback to goal direction
+        goal_pos = self.planned_path.poses[-1].pose.position
+        return math.atan2(goal_pos.y - robot_pos[1], goal_pos.x - robot_pos[0])
+    
+    def _is_aligned_with_path(self, robot_state: RobotState) -> bool:
+        """Check alignment using cached robot state"""
+        initial_direction = self._get_initial_path_direction(robot_state.position)
+        if initial_direction is None:
+            return True
+        
+        heading_error = abs(self._normalize_angle(initial_direction - robot_state.heading))
+        return heading_error <= self.alignment_threshold
+    
+    def _perform_initial_alignment(self, robot_state: RobotState) -> Tuple[float, float]:
+        """Optimized alignment with progressive speed control"""
+        initial_direction = self._get_initial_path_direction(robot_state.position)
+        if initial_direction is None:
+            return 0.0, 0.0
+        
+        heading_error = self._normalize_angle(initial_direction - robot_state.heading)
+        abs_error = abs(heading_error)
+        
+        # Progressive speed based on error magnitude
+        if abs_error > math.radians(90):
+            angular_vel_magnitude = self.max_alignment_angular_vel
+        elif abs_error > math.radians(30):
+            ratio = (abs_error - math.radians(30)) / (math.radians(60))
+            angular_vel_magnitude = self.alignment_angular_vel + ratio * (self.max_alignment_angular_vel - self.alignment_angular_vel)
+        elif abs_error > math.radians(10):
+            angular_vel_magnitude = self.alignment_angular_vel
+        else:
+            angular_vel_magnitude = self.min_alignment_angular_vel
+        
+        angular_vel = math.copysign(angular_vel_magnitude, heading_error)
+        angular_vel = max(-self.max_angular_vel, min(self.max_angular_vel, angular_vel))
+        
+        return 0.0, angular_vel
+    
+    def _find_lookahead_point(self, robot_pos: Tuple[float, float]) -> Optional[Tuple[float, float]]:
+        """Optimized lookahead point calculation using precomputed distances"""
+        if self.planned_path is None or len(self.planned_path.poses) < 2:
+            return None
+        
+        distance_to_goal = self._distance_to_goal(robot_pos)
+        
+        # Early termination if too close to goal
+        if distance_to_goal <= self.pre_stop_distance:
+            return None
+        
+        # Adaptive lookahead
+        if distance_to_goal < 2.0:
+            ratio = (distance_to_goal / 2.0) ** 0.5
+            adaptive_lookahead = max(self.min_lookahead * 2, self.path_lookahead * ratio)
+        else:
+            adaptive_lookahead = self.path_lookahead
+        
+        # Find closest point using precomputed data if available
+        closest_idx = 0
+        min_dist_sq = float('inf')
+        
+        for i, pose_stamped in enumerate(self.planned_path.poses):
+            pos = pose_stamped.pose.position
+            dx = pos.x - robot_pos[0]
+            dy = pos.y - robot_pos[1]
+            dist_sq = dx*dx + dy*dy
+            
+            if dist_sq < min_dist_sq:
+                min_dist_sq = dist_sq
+                closest_idx = i
+        
+        # Search for lookahead point
+        cumulative_dist = 0.0
+        for i in range(closest_idx, len(self.planned_path.poses) - 1):
+            p1 = self.planned_path.poses[i].pose.position
+            p2 = self.planned_path.poses[i + 1].pose.position
+            
+            # Use precomputed distance if available
+            if i < len(self.path_cache.waypoint_distances):
+                segment_length = self.path_cache.waypoint_distances[i]
+            else:
+                segment_length = math.sqrt((p2.x - p1.x)**2 + (p2.y - p1.y)**2)
+            
+            if cumulative_dist + segment_length >= adaptive_lookahead:
+                remaining_dist = adaptive_lookahead - cumulative_dist
+                ratio = remaining_dist / segment_length if segment_length > 0 else 0
+                
+                return (p1.x + ratio * (p2.x - p1.x), p1.y + ratio * (p2.y - p1.y))
+            
+            cumulative_dist += segment_length
+        
+        return None
+    
+    def _get_target_heading(self, robot_pos: Tuple[float, float]) -> Optional[float]:
+        """Optimized target heading calculation with smoothing"""
+        lookahead_point = self._find_lookahead_point(robot_pos)
+        if lookahead_point is None:
+            return None
+        
+        dx = lookahead_point[0] - robot_pos[0]
+        dy = lookahead_point[1] - robot_pos[1]
+        target_heading = math.atan2(dy, dx)
+        
+        # Smooth heading changes
+        if self.previous_target_heading is not None:
+            heading_change = self._normalize_angle(target_heading - self.previous_target_heading)
+            
+            # Adaptive rate limiting
+            distance_to_goal = self._distance_to_goal(robot_pos)
+            if distance_to_goal < 0.5:
+                limit = self.heading_change_limit * 0.3
+            elif distance_to_goal < 1.0:
+                limit = self.heading_change_limit * 0.6
+            else:
+                limit = self.heading_change_limit
+            
+            if abs(heading_change) > limit:
+                target_heading = self.previous_target_heading + math.copysign(limit, heading_change)
+        
+        self.previous_target_heading = target_heading
+        return target_heading
+    
+    def _generate_lane_headings(self, base_heading: float) -> np.ndarray:
+        """Optimized lane generation using pre-computed offsets"""
+        return base_heading + self.lane_offsets
+    
+    def _calculate_angular_velocity_pid(self, heading_error: float, dt: float) -> float:
+        """Optimized PID controller"""
+        # Dead zone with smooth transition
+        if abs(heading_error) < self.dead_zone:
+            heading_error *= (abs(heading_error) / self.dead_zone) ** 2
+        
+        # PID terms
+        proportional = self.angular_kp * heading_error
+        
+        # Integral with windup protection
+        self.integral_angular_error += heading_error * dt
+        max_integral = 0.3 / (self.angular_ki + 1e-6)
+        self.integral_angular_error = np.clip(self.integral_angular_error, -max_integral, max_integral)
+        integral = self.angular_ki * self.integral_angular_error
+        
+        # Derivative
+        derivative = self.angular_kd * (heading_error - self.previous_angular_error) / dt
+        
+        # Damping
+        damping = self.damping_factor * self.robot_state_cache.angular_velocity
+        
+        # Combine
+        angular_vel = proportional + integral + derivative - damping
+        
+        # Smooth and limit
+        angular_vel = (self.velocity_smooth_factor * self.previous_angular_vel + 
+                      (1 - self.velocity_smooth_factor) * angular_vel)
+        angular_vel = np.clip(angular_vel, -self.max_angular_vel, self.max_angular_vel)
+        
+        # Update state
+        self.previous_angular_error = heading_error
+        self.previous_angular_vel = angular_vel
+        
+        return angular_vel
+    
+    def _calculate_velocities(self, target_heading: float, robot_state: RobotState, 
+                            distance_to_goal: float) -> Tuple[float, float]:
+        """Optimized velocity calculation"""
+        heading_error = self._normalize_angle(target_heading - robot_state.heading)
+        
+        # Time delta
+        current_time = robot_state.timestamp
+        dt = (current_time - self.last_time) if self.last_time else self.timer_period
+        dt = max(dt, 0.01)
+        self.last_time = current_time
+        
+        # Angular velocity from PID
+        angular_vel = self._calculate_angular_velocity_pid(heading_error, dt)
+        
+        # Linear velocity calculation
+        turn_factor = max(0.4, 1.0 - abs(heading_error) / math.pi)
+        angular_speed_factor = max(0.5, 1.0 - 0.6 * abs(angular_vel) / self.max_angular_vel)
+        
+        # Distance-based speed reduction
+        if distance_to_goal < 1.0:
+            normalized_dist = distance_to_goal / 1.0
+            goal_speed_factor = max(0.15, 0.3 + 0.7 * (normalized_dist ** 0.7))
+        else:
+            goal_speed_factor = 1.0
+        
+        linear_vel = self.max_linear_vel * turn_factor * angular_speed_factor * goal_speed_factor
+        
+        # Smooth linear velocity
+        smooth_factor = 0.85 if distance_to_goal < 0.5 else 0.75 if distance_to_goal < 1.0 else self.velocity_smooth_factor
+        linear_vel = smooth_factor * self.previous_linear_vel + (1 - smooth_factor) * linear_vel
+        
+        # Minimum velocity threshold
+        if linear_vel < 0.03 and distance_to_goal > self.goal_pos_tol:
+            linear_vel = 0.03
+        
+        self.previous_linear_vel = linear_vel
+        return linear_vel, angular_vel
+    
+    def _publish_stop_command(self):
+        """Optimized stop command - reuse Twist object"""
+        if not hasattr(self, '_stop_cmd'):
+            self._stop_cmd = Twist()  # Create once, reuse
+        self.cmd_vel_pub.publish(self._stop_cmd)
+    
+    def navigation_callback(self):
+        """Enhanced main navigation loop with finish detection"""
+        # Early exit checks
+        if (self.current_pose is None or self.planned_path is None or 
+            len(self.planned_path.poses) == 0):
+            self._publish_stop_command()
+            self.navigation_state = NavigationState.IDLE
+            return
+        
+        current_time = self.get_clock().now().nanoseconds / 1e9
+        robot_state = self._get_robot_state(current_time)
+        
+        # FIXED: Check if navigation is finished with proper error handling
+        try:
+            if self._check_navigation_finished(robot_state):
+                if not self.navigation_finished:
+                    self.navigation_finished = True
+                    self.navigation_state = NavigationState.FINISHED
+                    self._publish_finish_status(robot_state)
+                
+                # Continue publishing stop command even when finished
+                self._publish_stop_command()
+                return
+        except Exception as e:
+            self.get_logger().error(f'Error checking navigation finished state: {e}')
+            # Continue with normal navigation to avoid getting stuck
+        
+        # Force stop check - highest priority
+        if not self.force_stop:
+            distance_to_goal = self._distance_to_goal(robot_state.position)
+            if self._should_stop_at_goal(robot_state.position):
+                self.force_stop = True
+                self.goal_reached = True
+                # FIXED: Store ROS time object, not float
+                self.goal_reached_time = self.get_clock().now()
+                self.navigation_state = NavigationState.AT_GOAL
+                self._publish_navigation_status("GOAL_REACHED", robot_state)
+                self.get_logger().info(f'FORCE STOP: Goal reached at {distance_to_goal:.3f}m')
+        
+        if self.force_stop:
+            self._publish_stop_command()
+            return
+        
+        # State machine with optimized transitions
+        if self.navigation_state == NavigationState.IDLE:
+            if self._is_aligned_with_path(robot_state):
+                self.navigation_state = NavigationState.FOLLOWING
+                self._publish_navigation_status("FOLLOWING", robot_state)
+            else:
+                self.navigation_state = NavigationState.ALIGNING
+                self.alignment_start_time = self.get_clock().now()
+                self._publish_navigation_status("ALIGNING", robot_state)
+        
+        elif self.navigation_state == NavigationState.ALIGNING:
+            # Timeout check with proper ROS time handling
+            if self.alignment_start_time:
+                try:
+                    duration = (self.get_clock().now() - self.alignment_start_time).nanoseconds / 1e9
+                    if duration > 10.0:
+                        self.navigation_state = NavigationState.FOLLOWING
+                        self._publish_navigation_status("ALIGNMENT_TIMEOUT", robot_state)
+                        self.get_logger().warn('Alignment timeout')
+                except Exception as e:
+                    self.get_logger().error(f'Error calculating alignment duration: {e}')
+                    # Force transition to following state on error
+                    self.navigation_state = NavigationState.FOLLOWING
+            
+            if self._is_aligned_with_path(robot_state):
+                self.navigation_state = NavigationState.FOLLOWING
+                self._publish_navigation_status("ALIGNED", robot_state)
+            else:
+                linear_vel, angular_vel = self._perform_initial_alignment(robot_state)
+                cmd = Twist()
+                cmd.linear.x = linear_vel
+                cmd.angular.z = angular_vel
+                self.cmd_vel_pub.publish(cmd)
+                return
+        
+        elif self.navigation_state == NavigationState.AT_GOAL:
+            self._publish_stop_command()
+            return
+        
+        elif self.navigation_state == NavigationState.FINISHED:
+            # Keep publishing stop command and finish status
+            self._publish_stop_command()
+            if not self.finish_published:
+                try:
+                    self._publish_finish_status(robot_state)
+                except Exception as e:
+                    self.get_logger().error(f'Error publishing finish status: {e}')
+            return
+        
+        # Path following logic (only for FOLLOWING state)
+        if self.navigation_state != NavigationState.FOLLOWING:
+            return
+        
+        target_heading = self._get_target_heading(robot_state.position)
+        if target_heading is None:
+            self._publish_stop_command()
+            return
+        
+        # Generate lanes and select center lane
+        lane_headings = self._generate_lane_headings(target_heading)
+        selected_heading = lane_headings[self.half_lanes]  # Always center lane
+        
+        # Calculate velocities
+        distance_to_goal = self._distance_to_goal(robot_state.position)
+        linear_vel, angular_vel = self._calculate_velocities(selected_heading, robot_state, distance_to_goal)
+        
+        # Publish command
+        cmd = Twist()
+        cmd.linear.x = linear_vel
+        cmd.angular.z = angular_vel
+        self.cmd_vel_pub.publish(cmd)
+
+def main(args=None):
+    rclpy.init(args=args)
+    
+    try:
+        node = DynamicNavigationNode()
+        rclpy.spin(node)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if 'node' in locals():
+            node._publish_stop_command()
+            # FIXED: Publish final finish status if navigation was completed
+            if hasattr(node, 'navigation_finished') and node.navigation_finished:
+                try:
+                    status_msg = String()
+                    status_msg.data = f"SHUTDOWN_FINISHED|timestamp:{node.get_clock().now().nanoseconds}"
+                    node.navigation_status_pub.publish(status_msg)
+                    node.get_logger().info('Final finish status published on shutdown')
+                except Exception as e:
+                    node.get_logger().error(f'Error publishing final status: {e}')
+            node.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()

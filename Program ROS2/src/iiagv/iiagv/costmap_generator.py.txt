@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from nav_msgs.msg import OccupancyGrid
+from geometry_msgs.msg import Pose, Point, Quaternion
+from std_msgs.msg import Header
+import numpy as np
+import math
+from scipy.ndimage import distance_transform_edt
+from collections import deque
+
+class CostmapGenerator(Node):
+    def __init__(self):
+        super().__init__('costmap_generator')
+        
+        # Subscriber untuk topic /map
+        self.map_subscription = self.create_subscription(
+            OccupancyGrid,
+            '/map',
+            self.map_callback,
+            10)
+        
+        # Publisher untuk topic /global_costmap
+        self.costmap_publisher = self.create_publisher(
+            OccupancyGrid,
+            '/global_costmap',
+            10)
+        
+        # Parameter untuk konfigurasi costmap
+        self.declare_parameter('inflation_radius', 0.4)
+        self.declare_parameter('cost_scaling_factor', 12.0)
+        self.declare_parameter('lethal_cost', 254)
+        self.declare_parameter('inscribed_cost', 253)
+        self.declare_parameter('neutral_cost', 0)
+        self.declare_parameter('use_fast_algorithm', True)  # pilih algoritma
+        
+        # Ambil parameter
+        self.inflation_radius = self.get_parameter('inflation_radius').get_parameter_value().double_value
+        self.cost_scaling_factor = self.get_parameter('cost_scaling_factor').get_parameter_value().double_value
+        self.lethal_cost = self.get_parameter('lethal_cost').get_parameter_value().integer_value
+        self.inscribed_cost = self.get_parameter('inscribed_cost').get_parameter_value().integer_value
+        self.neutral_cost = self.get_parameter('neutral_cost').get_parameter_value().integer_value
+        self.use_fast_algorithm = self.get_parameter('use_fast_algorithm').get_parameter_value().bool_value
+        
+        # Cache untuk lookup table cost
+        self.cost_lookup_table = None
+        self.last_resolution = None
+        
+        self.get_logger().info('Costmap Generator Node telah dimulai (Optimized)')
+        self.get_logger().info(f'Inflation radius: {self.inflation_radius}m')
+        self.get_logger().info(f'Fast algorithm: {self.use_fast_algorithm}')
+        
+    def map_callback(self, msg):
+        """Callback untuk memproses map dan menggenerate costmap"""
+        try:
+            start_time = self.get_clock().now()
+            
+            # Konversi data map ke numpy array
+            width = msg.info.width
+            height = msg.info.height
+            resolution = msg.info.resolution
+            
+            # Reshape data ke 2D array
+            map_data = np.array(msg.data, dtype=np.int8)
+            map_2d = map_data.reshape((height, width))
+            
+            # Generate costmap dengan algoritma yang dipilih
+            if self.use_fast_algorithm:
+                costmap_2d = self.generate_costmap_fast(map_2d, resolution)
+            else:
+                costmap_2d = self.generate_costmap_wavefront(map_2d, resolution)
+            
+            # Buat pesan costmap
+            costmap_msg = self.create_costmap_message(costmap_2d, msg.info, msg.header)
+            
+            # Publish costmap
+            self.costmap_publisher.publish(costmap_msg)
+            
+            # Log waktu komputasi
+            end_time = self.get_clock().now()
+            duration = (end_time - start_time).nanoseconds / 1e6  # ms
+            self.get_logger().info(f'Costmap generated in {duration:.1f}ms')
+            
+        except Exception as e:
+            self.get_logger().error(f'Error dalam memproses map: {str(e)}')
+    
+    def generate_costmap_fast(self, map_2d, resolution):
+        """Generate costmap menggunakan Distance Transform (SANGAT CEPAT)"""
+        height, width = map_2d.shape
+        
+        # Buat binary mask untuk obstacle dan unknown
+        obstacles = (map_2d == 100) | (map_2d == -1)
+        free_space = ~obstacles
+        
+        # Hitung distance transform untuk free space
+        # Memberikan jarak euclidean ke obstacle terdekat untuk setiap pixel
+        distances_pixels = distance_transform_edt(free_space)
+        distances_meters = distances_pixels * resolution
+        
+        # Inisialisasi costmap
+        costmap = np.full((height, width), self.lethal_cost, dtype=np.uint8)
+        
+        # Update cost lookup table jika resolution berubah
+        if self.last_resolution != resolution:
+            self.update_cost_lookup_table(resolution)
+            self.last_resolution = resolution
+        
+        # Vectorized cost assignment
+        free_mask = free_space & (distances_meters <= self.inflation_radius)
+        if np.any(free_mask):
+            # Gunakan lookup table untuk performa maksimal
+            distance_indices = np.round(distances_meters[free_mask] / resolution).astype(int)
+            distance_indices = np.clip(distance_indices, 0, len(self.cost_lookup_table) - 1)
+            costmap[free_mask] = self.cost_lookup_table[distance_indices]
+        
+        # Area di luar inflation radius = neutral cost
+        far_free_mask = free_space & (distances_meters > self.inflation_radius)
+        costmap[far_free_mask] = self.neutral_cost
+        
+        return costmap
+    
+    def generate_costmap_wavefront(self, map_2d, resolution):
+        """Generate costmap menggunakan Wavefront Algorithm (CEPAT)"""
+        height, width = map_2d.shape
+        costmap = np.full((height, width), self.lethal_cost, dtype=np.uint8)
+        
+        # Radius dalam pixels
+        inflation_radius_pixels = int(math.ceil(self.inflation_radius / resolution))
+        
+        # Temukan obstacle
+        obstacles = np.where((map_2d == 100) | (map_2d == -1))
+        obstacle_set = set(zip(obstacles[0], obstacles[1]))
+        
+        # BFS queue untuk wavefront
+        queue = deque()
+        visited = np.zeros((height, width), dtype=bool)
+        
+        # Mulai dari semua obstacle
+        for y, x in zip(obstacles[0], obstacles[1]):
+            queue.append((x, y, 0))  # x, y, distance
+            visited[y, x] = True
+        
+        # Directions untuk 8-connectivity
+        directions = [(-1,-1), (-1,0), (-1,1), (0,-1), (0,1), (1,-1), (1,0), (1,1)]
+        
+        while queue:
+            x, y, dist = queue.popleft()
+            
+            if dist > inflation_radius_pixels:
+                continue
+                
+            # Hitung cost berdasarkan jarak
+            distance_meters = dist * resolution
+            cost = self.calculate_cost(distance_meters)
+            
+            if (y, x) not in obstacle_set:  # Jangan overwrite obstacle
+                costmap[y, x] = min(costmap[y, x], cost)
+            
+            # Expand ke neighbor
+            for dx, dy in directions:
+                nx, ny = x + dx, y + dy
+                if (0 <= nx < width and 0 <= ny < height and 
+                    not visited[ny, nx]):
+                    queue.append((nx, ny, dist + 1))
+                    visited[ny, nx] = True
+        
+        # Set neutral cost untuk area yang tidak terpengaruh inflasi
+        unvisited_free = ~visited & (map_2d == 0)
+        costmap[unvisited_free] = self.neutral_cost
+        
+        return costmap
+    
+    def update_cost_lookup_table(self, resolution):
+        """Update lookup table untuk cost berdasarkan jarak"""
+        max_pixels = int(self.inflation_radius / resolution) + 1
+        self.cost_lookup_table = np.zeros(max_pixels + 1, dtype=np.uint8)
+        
+        for i in range(max_pixels + 1):
+            distance_meters = i * resolution
+            self.cost_lookup_table[i] = self.calculate_cost(distance_meters)
+    
+    def calculate_cost(self, distance_meters):
+        """Hitung cost berdasarkan jarak dalam meter"""
+        if distance_meters == 0:
+            return self.lethal_cost
+        
+        inscribed_radius = 0.23  # radius robot
+        
+        if distance_meters <= inscribed_radius:
+            return self.inscribed_cost
+        elif distance_meters >= self.inflation_radius:
+            return self.neutral_cost
+        else:
+            # Exponential decay
+            factor = math.exp(-1.0 * self.cost_scaling_factor * 
+                            (distance_meters - inscribed_radius))
+            cost = int((self.inscribed_cost - 1) * factor)
+            return max(cost, self.neutral_cost + 1)
+    
+    def create_costmap_message(self, costmap_2d, map_info, header):
+        """Buat pesan ROS2 OccupancyGrid untuk costmap"""
+        costmap_msg = OccupancyGrid()
+        
+        costmap_msg.header = Header()
+        costmap_msg.header.stamp = self.get_clock().now().to_msg()
+        costmap_msg.header.frame_id = header.frame_id
+        
+        costmap_msg.info = map_info
+        
+        # Flatten dan convert ke list
+        costmap_1d = costmap_2d.flatten()
+        costmap_msg.data = costmap_1d.astype(np.int8).tolist()
+        
+        return costmap_msg
+
+def main(args=None):
+    rclpy.init(args=args)
+    
+    try:
+        costmap_generator = CostmapGenerator()
+        rclpy.spin(costmap_generator)
+        
+    except KeyboardInterrupt:
+        pass
+    
+    except Exception as e:
+        print(f'Error: {e}')
+    
+    finally:
+        if 'costmap_generator' in locals():
+            costmap_generator.destroy_node()
+        rclpy.shutdown()
+
+if __name__ == '__main__':
+    main()

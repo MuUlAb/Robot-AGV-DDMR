@@ -1,0 +1,611 @@
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+import math
+import numpy as np
+
+
+class LaserFilter(Node):
+    def __init__(self):
+        super().__init__('laser_scan_filter')
+        
+        # Parameter untuk rentang sudut sensor (dari program asli)
+        self.declare_parameter('min_angle_deg', -177.65)    # Sudut minimum sensor
+        self.declare_parameter('max_angle_deg', 2.35)       # Sudut maksimum sensor
+        
+        # Parameter untuk zona deteksi (dalam derajat relatif terhadap orientasi sensor)
+        self.declare_parameter('center_zone_start', 30.0)   # Zona tengah mulai
+        self.declare_parameter('center_zone_end', 150.0)    # Zona tengah akhir
+        self.declare_parameter('center_zone_range', 0.6)    # Jarak maksimal zona tengah
+        self.declare_parameter('side_zone_range', 0.4)      # Jarak maksimal zona samping
+        
+        # Parameter untuk behavior filtering objek jauh
+        self.declare_parameter('clip_far_objects', False)    # True: potong ke max_range, False: set ke NaN
+        
+        # Parameter rentang jarak (dari program asli)
+        self.declare_parameter('min_range', 0.1)            # Rentang minimal
+        
+        # Ambil nilai parameter
+        self.min_angle_deg = self.get_parameter('min_angle_deg').get_parameter_value().double_value
+        self.max_angle_deg = self.get_parameter('max_angle_deg').get_parameter_value().double_value
+        self.center_zone_start = self.get_parameter('center_zone_start').get_parameter_value().double_value
+        self.center_zone_end = self.get_parameter('center_zone_end').get_parameter_value().double_value
+        self.center_zone_range = self.get_parameter('center_zone_range').get_parameter_value().double_value
+        self.side_zone_range = self.get_parameter('side_zone_range').get_parameter_value().double_value
+        self.min_range = self.get_parameter('min_range').get_parameter_value().double_value
+        self.clip_far_objects = self.get_parameter('clip_far_objects').get_parameter_value().bool_value
+        
+        # Konversi ke radian
+        self.min_angle_rad = math.radians(self.min_angle_deg)
+        self.max_angle_rad = math.radians(self.max_angle_deg)
+        self.center_zone_start_rad = math.radians(self.center_zone_start)
+        self.center_zone_end_rad = math.radians(self.center_zone_end)
+        
+        # Publisher dan Subscriber
+        self.scan_subscriber = self.create_subscription(
+            LaserScan,
+            '/scan',
+            self.scan_callback,
+            10
+        )
+        
+        self.filtered_scan_publisher = self.create_publisher(
+            LaserScan,
+            '/scan_filtered',
+            10
+        )
+        
+        # Log informasi
+        self.get_logger().info(f'Zone-Based LaserScan Filter started')
+        self.get_logger().info(f'Sensor angles: {self.min_angle_deg}° to {self.max_angle_deg}°')
+        self.get_logger().info(f'Center zone: {self.center_zone_start}° to {self.center_zone_end}° (max: {self.center_zone_range}m)')
+        self.get_logger().info(f'Side zones: 0°-{self.center_zone_start}° and {self.center_zone_end}°-180° (max: {self.side_zone_range}m)')
+        self.get_logger().info(f'Minimum range: {self.min_range}m')
+        self.get_logger().info(f'Far object handling: {"Clip to max" if self.clip_far_objects else "Set to NaN"}')
+        self.get_logger().info(f'Subscribing to: /scan')
+        self.get_logger().info(f'Publishing to: /scan_filtered')
+
+    def scan_callback(self, msg):
+        """
+        Callback function untuk memproses data LaserScan dengan zone-based filtering
+        Menggunakan pendekatan yang sama dengan program asli untuk efisiensi
+        """
+        try:
+            # Buat salinan message (sama seperti program asli)
+            filtered_msg = LaserScan()
+            filtered_msg.header = msg.header
+            filtered_msg.angle_min = max(msg.angle_min, self.min_angle_rad)
+            filtered_msg.angle_max = min(msg.angle_max, self.max_angle_rad)
+            filtered_msg.angle_increment = msg.angle_increment
+            filtered_msg.time_increment = msg.time_increment
+            filtered_msg.scan_time = msg.scan_time
+            filtered_msg.range_min = max(msg.range_min, self.min_range)
+            
+            # Hitung indeks range yang akan diproses (sama seperti program asli)
+            start_index = self.angle_to_index(msg, self.min_angle_rad)
+            end_index = self.angle_to_index(msg, self.max_angle_rad)
+            
+            # Pastikan indeks dalam batas valid
+            start_index = max(0, start_index)
+            end_index = min(len(msg.ranges) - 1, end_index)
+            
+            if start_index <= end_index:
+                # Ekstrak data ranges dalam rentang yang diinginkan
+                raw_ranges = list(msg.ranges[start_index:end_index + 1])
+                filtered_ranges = []
+                
+                # Pre-compute zone boundaries untuk efisiensi
+                total_sensor_range = self.max_angle_deg - self.min_angle_deg  # 180°
+                
+                # Process setiap range point dengan zone-based filtering
+                for i, range_val in enumerate(raw_ranges):
+                    # Hitung sudut aktual untuk titik ini
+                    actual_angle_rad = msg.angle_min + (start_index + i) * msg.angle_increment
+                    
+                    # Konversi ke sistem koordinat 0-180° (mapping sensor ke derajat normal)
+                    angle_deg_normalized = self.convert_sensor_angle_to_degrees(actual_angle_rad, msg.angle_min)
+                    
+                    # Terapkan zone-based filtering
+                    filtered_range = self.apply_zone_filter(angle_deg_normalized, range_val)
+                    filtered_ranges.append(filtered_range)
+                
+                filtered_msg.ranges = filtered_ranges
+                
+                # Set range_max berdasarkan zona maksimal
+                filtered_msg.range_max = max(self.center_zone_range, self.side_zone_range)
+                
+                # Salin intensities jika ada (sama seperti program asli)
+                if len(msg.intensities) > 0:
+                    filtered_msg.intensities = list(msg.intensities[start_index:end_index + 1])
+                else:
+                    filtered_msg.intensities = []
+                
+                # Update angle_min dan angle_max berdasarkan data aktual (sama seperti program asli)
+                filtered_msg.angle_min = msg.angle_min + start_index * msg.angle_increment
+                filtered_msg.angle_max = msg.angle_min + end_index * msg.angle_increment
+                
+                # Publish filtered scan
+                self.filtered_scan_publisher.publish(filtered_msg)
+                
+                # Debug log (sama seperti program asli)
+                self.get_logger().debug(
+                    f'Filtered scan: {len(filtered_msg.ranges)} points, '
+                    f'angles: {math.degrees(filtered_msg.angle_min):.1f}° to {math.degrees(filtered_msg.angle_max):.1f}°'
+                )
+            else:
+                self.get_logger().warn('Invalid angle range - no data to publish')
+                
+        except Exception as e:
+            self.get_logger().error(f'Error processing laser scan: {str(e)}')
+
+    def convert_sensor_angle_to_degrees(self, angle_rad, angle_min_rad):
+        """
+        Konversi sudut sensor ke sistem 0-180° dengan mapping yang benar
+        Tidak mengubah orientasi sensor, hanya mapping ke rentang 0-180
+        """
+        # Hitung posisi relatif dalam rentang sensor
+        sensor_range_rad = self.max_angle_rad - self.min_angle_rad
+        relative_position = (angle_rad - self.min_angle_rad) / sensor_range_rad
+        
+        # Map ke rentang 0-180°
+        angle_deg = relative_position * 180.0
+        
+        # Pastikan dalam batas 0-180
+        return max(0.0, min(180.0, angle_deg))
+
+    def apply_zone_filter(self, angle_deg, range_val):
+        """
+        Terapkan filtering berdasarkan zona dengan logika yang benar
+        Mengikuti pendekatan program asli untuk menghindari objek palsu
+        """
+        # Handle nilai invalid (sama seperti program asli)
+        if math.isnan(range_val) or math.isinf(range_val):
+            return range_val
+        
+        # Filter jarak minimum (sama seperti program asli)
+        if range_val < self.min_range:
+            return float('nan')
+        
+        # Tentukan zona dan terapkan batas maksimal
+        if self.center_zone_start <= angle_deg <= self.center_zone_end:
+            # Zona tengah (30° - 150°): maksimal 2 meter
+            max_range = self.center_zone_range
+        else:
+            # Zona samping: maksimal 1 meter
+            max_range = self.side_zone_range
+        
+        # ✅ PERBAIKAN: Gunakan logika yang sama dengan program asli
+        if range_val > max_range:
+            if self.clip_far_objects:
+                # Mode clipping: potong ke max_range (bisa menyebabkan objek palsu)
+                return max_range
+            else:
+                # Mode NaN: set ke NaN untuk menghindari objek palsu (default)
+                return float('nan')
+        else:
+            # Nilai dalam batas normal
+            return range_val
+
+    def angle_to_index(self, scan_msg, angle):
+        """
+        Konversi sudut ke indeks array ranges (sama seperti program asli)
+        """
+        if scan_msg.angle_increment == 0:
+            return 0
+        
+        index = int((angle - scan_msg.angle_min) / scan_msg.angle_increment)
+        return index
+
+    def normalize_angle(self, angle):
+        """
+        Normalisasi sudut ke rentang [-pi, pi] (sama seperti program asli)
+        """
+        while angle > math.pi:
+            angle -= 2.0 * math.pi
+        while angle < -math.pi:
+            angle += 2.0 * math.pi
+        return angle
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    
+    try:
+        node = LaserFilter()
+        
+        print("Zone-Based LaserScan Filter Node started!")
+        print("Configuration:")
+        print(f"  Sensor range: {node.min_angle_deg}° to {node.max_angle_deg}°")
+        print(f"  Center zone (30°-150°): max {node.center_zone_range}m")
+        print(f"  Side zones (0°-30°, 150°-180°): max {node.side_zone_range}m")
+        print("Press Ctrl+C to stop...")
+        
+        rclpy.spin(node)
+        
+    except KeyboardInterrupt:
+        print("\nShutting down Zone-Based LaserScan Filter Node...")
+    except Exception as e:
+        print(f"Error: {e}")
+    finally:
+        if 'node' in locals():
+            node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
+
+
+=========================================================================================
+
+
+#!/usr/bin/env python3
+
+import rclpy
+from rclpy.node import Node
+from sensor_msgs.msg import LaserScan
+import math
+import numpy as np
+
+
+class LaserFilter(Node):
+    def __init__(self):
+        super().__init__('laser_scan_filter')
+        
+        # Parameter untuk rentang sudut sensor (dari program asli)
+        self.declare_parameter('min_angle_deg', -177.65)    # Sudut minimum sensor -192.65 -177.65
+        self.declare_parameter('max_angle_deg', 2.35)       # Sudut maksimum sensor 17.35 2.35
+        
+        # Parameter untuk zona deteksi (dalam derajat relatif terhadap orientasi sensor)
+        self.declare_parameter('center_zone_start', 30.0)   # Zona tengah mulai
+        self.declare_parameter('center_zone_end', 150.0)    # Zona tengah akhir
+        self.declare_parameter('center_zone_range', 0.6)    # Jarak maksimal zona tengah
+        self.declare_parameter('side_zone_range', 0.4)      # Jarak maksimal zona samping
+        
+        # ✅ PARAMETER BARU: Zona belakang untuk area yang belum ter-cover
+        self.declare_parameter('rear_zone_range', 0.4)      # Jarak maksimal zona belakang
+        self.declare_parameter('enable_rear_zone', True)    # Enable/disable zona belakang
+        
+        # Parameter untuk behavior filtering objek jauh
+        self.declare_parameter('clip_far_objects', False)    # True: potong ke max_range, False: set ke NaN
+        
+        # Parameter rentang jarak (dari program asli)
+        self.declare_parameter('min_range', 0.1)            # Rentang minimal
+        
+        # Ambil nilai parameter
+        self.min_angle_deg = self.get_parameter('min_angle_deg').get_parameter_value().double_value
+        self.max_angle_deg = self.get_parameter('max_angle_deg').get_parameter_value().double_value
+        self.center_zone_start = self.get_parameter('center_zone_start').get_parameter_value().double_value
+        self.center_zone_end = self.get_parameter('center_zone_end').get_parameter_value().double_value
+        self.center_zone_range = self.get_parameter('center_zone_range').get_parameter_value().double_value
+        self.side_zone_range = self.get_parameter('side_zone_range').get_parameter_value().double_value
+        self.rear_zone_range = self.get_parameter('rear_zone_range').get_parameter_value().double_value
+        self.enable_rear_zone = self.get_parameter('enable_rear_zone').get_parameter_value().bool_value
+        self.min_range = self.get_parameter('min_range').get_parameter_value().double_value
+        self.clip_far_objects = self.get_parameter('clip_far_objects').get_parameter_value().bool_value
+        
+        # Konversi ke radian
+        self.min_angle_rad = math.radians(self.min_angle_deg)
+        self.max_angle_rad = math.radians(self.max_angle_deg)
+        self.center_zone_start_rad = math.radians(self.center_zone_start)
+        self.center_zone_end_rad = math.radians(self.center_zone_end)
+        
+        # Publisher dan Subscriber
+        self.scan_subscriber = self.create_subscription(
+            LaserScan,
+            '/scan',
+            self.scan_callback,
+            10
+        )
+        
+        self.filtered_scan_publisher = self.create_publisher(
+            LaserScan,
+            '/scan_filtered',
+            10
+        )
+        
+        # Log informasi
+        self.get_logger().info(f'Enhanced Zone-Based LaserScan Filter started')
+        self.get_logger().info(f'Sensor angles: {self.min_angle_deg}° to {self.max_angle_deg}°')
+        self.get_logger().info(f'Center zone: {self.center_zone_start}° to {self.center_zone_end}° (max: {self.center_zone_range}m)')
+        self.get_logger().info(f'Side zones: 0°-{self.center_zone_start}° and {self.center_zone_end}°-180° (max: {self.side_zone_range}m)')
+        if self.enable_rear_zone:
+            self.get_logger().info(f'Rear zone: ENABLED (max: {self.rear_zone_range}m)')
+        else:
+            self.get_logger().info(f'Rear zone: DISABLED')
+        self.get_logger().info(f'Minimum range: {self.min_range}m')
+        self.get_logger().info(f'Far object handling: {"Clip to max" if self.clip_far_objects else "Set to NaN"}')
+        self.get_logger().info(f'Subscribing to: /scan')
+        self.get_logger().info(f'Publishing to: /scan_filtered')
+
+    def scan_callback(self, msg):
+        """
+        Callback function untuk memproses data LaserScan dengan enhanced zone-based filtering
+        """
+        try:
+            # ✅ ENHANCEMENT: Process seluruh range sensor jika rear zone enabled
+            if self.enable_rear_zone:
+                # Process seluruh range sensor untuk coverage maksimal
+                filtered_msg = self.process_full_range_scan(msg)
+            else:
+                # Process hanya range terbatas (mode original)
+                filtered_msg = self.process_limited_range_scan(msg)
+            
+            # Publish filtered scan
+            self.filtered_scan_publisher.publish(filtered_msg)
+            
+            # Debug log
+            self.get_logger().debug(
+                f'Filtered scan: {len(filtered_msg.ranges)} points, '
+                f'angles: {math.degrees(filtered_msg.angle_min):.1f}° to {math.degrees(filtered_msg.angle_max):.1f}°'
+            )
+                
+        except Exception as e:
+            self.get_logger().error(f'Error processing laser scan: {str(e)}')
+
+    def process_full_range_scan(self, msg):
+        """
+        ✅ FUNGSI BARU: Process seluruh range sensor untuk coverage maksimal
+        """
+        # Buat salinan message dengan range penuh
+        filtered_msg = LaserScan()
+        filtered_msg.header = msg.header
+        filtered_msg.angle_min = msg.angle_min  # Gunakan full range sensor
+        filtered_msg.angle_max = msg.angle_max  # Gunakan full range sensor
+        filtered_msg.angle_increment = msg.angle_increment
+        filtered_msg.time_increment = msg.time_increment
+        filtered_msg.scan_time = msg.scan_time
+        filtered_msg.range_min = max(msg.range_min, self.min_range)
+        
+        # Process seluruh data ranges
+        filtered_ranges = []
+        
+        for i, range_val in enumerate(msg.ranges):
+            # Hitung sudut aktual untuk titik ini
+            actual_angle_rad = msg.angle_min + i * msg.angle_increment
+            
+            # Konversi ke sistem koordinat untuk zone detection
+            angle_deg_normalized = self.convert_sensor_angle_to_degrees_full(actual_angle_rad, msg.angle_min, msg.angle_max)
+            
+            # Terapkan enhanced zone-based filtering
+            filtered_range = self.apply_enhanced_zone_filter(angle_deg_normalized, range_val)
+            filtered_ranges.append(filtered_range)
+        
+        filtered_msg.ranges = filtered_ranges
+        
+        # Set range_max berdasarkan zona maksimal
+        filtered_msg.range_max = max(self.center_zone_range, self.side_zone_range, self.rear_zone_range)
+        
+        # Salin intensities jika ada
+        if len(msg.intensities) > 0:
+            filtered_msg.intensities = list(msg.intensities)
+        else:
+            filtered_msg.intensities = []
+        
+        return filtered_msg
+
+    def process_limited_range_scan(self, msg):
+        """
+        Fungsi original untuk process range terbatas
+        """
+        # Buat salinan message (sama seperti program asli)
+        filtered_msg = LaserScan()
+        filtered_msg.header = msg.header
+        filtered_msg.angle_min = max(msg.angle_min, self.min_angle_rad)
+        filtered_msg.angle_max = min(msg.angle_max, self.max_angle_rad)
+        filtered_msg.angle_increment = msg.angle_increment
+        filtered_msg.time_increment = msg.time_increment
+        filtered_msg.scan_time = msg.scan_time
+        filtered_msg.range_min = max(msg.range_min, self.min_range)
+        
+        # Hitung indeks range yang akan diproses
+        start_index = self.angle_to_index(msg, self.min_angle_rad)
+        end_index = self.angle_to_index(msg, self.max_angle_rad)
+        
+        # Pastikan indeks dalam batas valid
+        start_index = max(0, start_index)
+        end_index = min(len(msg.ranges) - 1, end_index)
+        
+        if start_index <= end_index:
+            # Ekstrak data ranges dalam rentang yang diinginkan
+            raw_ranges = list(msg.ranges[start_index:end_index + 1])
+            filtered_ranges = []
+            
+            # Process setiap range point
+            for i, range_val in enumerate(raw_ranges):
+                # Hitung sudut aktual untuk titik ini
+                actual_angle_rad = msg.angle_min + (start_index + i) * msg.angle_increment
+                
+                # Konversi ke sistem koordinat 0-180°
+                angle_deg_normalized = self.convert_sensor_angle_to_degrees(actual_angle_rad, msg.angle_min)
+                
+                # Terapkan zone-based filtering original
+                filtered_range = self.apply_zone_filter(angle_deg_normalized, range_val)
+                filtered_ranges.append(filtered_range)
+            
+            filtered_msg.ranges = filtered_ranges
+            
+            # Set range_max
+            filtered_msg.range_max = max(self.center_zone_range, self.side_zone_range)
+            
+            # Salin intensities jika ada
+            if len(msg.intensities) > 0:
+                filtered_msg.intensities = list(msg.intensities[start_index:end_index + 1])
+            else:
+                filtered_msg.intensities = []
+            
+            # Update angle_min dan angle_max berdasarkan data aktual
+            filtered_msg.angle_min = msg.angle_min + start_index * msg.angle_increment
+            filtered_msg.angle_max = msg.angle_min + end_index * msg.angle_increment
+        else:
+            self.get_logger().warn('Invalid angle range - no data to publish')
+            filtered_msg.ranges = []
+            filtered_msg.intensities = []
+        
+        return filtered_msg
+
+    def convert_sensor_angle_to_degrees_full(self, angle_rad, angle_min_rad, angle_max_rad):
+        """
+        ✅ FUNGSI BARU: Konversi sudut sensor ke sistem 0-360° untuk full coverage
+        """
+        # Hitung posisi relatif dalam rentang sensor penuh
+        sensor_range_rad = angle_max_rad - angle_min_rad
+        relative_position = (angle_rad - angle_min_rad) / sensor_range_rad
+        
+        # Map ke rentang 0-360° untuk full coverage
+        angle_deg = relative_position * 360.0
+        
+        # Normalisasi ke 0-360
+        while angle_deg < 0:
+            angle_deg += 360.0
+        while angle_deg >= 360:
+            angle_deg -= 360.0
+        
+        return angle_deg
+
+    def convert_sensor_angle_to_degrees(self, angle_rad, angle_min_rad):
+        """
+        Konversi sudut sensor ke sistem 0-180° (fungsi original)
+        """
+        # Hitung posisi relatif dalam rentang sensor
+        sensor_range_rad = self.max_angle_rad - self.min_angle_rad
+        relative_position = (angle_rad - self.min_angle_rad) / sensor_range_rad
+        
+        # Map ke rentang 0-180°
+        angle_deg = relative_position * 180.0
+        
+        # Pastikan dalam batas 0-180
+        return max(0.0, min(180.0, angle_deg))
+
+    def apply_enhanced_zone_filter(self, angle_deg, range_val):
+        """
+        ✅ FUNGSI BARU: Enhanced zone filtering dengan support zona belakang
+        """
+        # Handle nilai invalid
+        if math.isnan(range_val) or math.isinf(range_val):
+            return range_val
+        
+        # Filter jarak minimum
+        if range_val < self.min_range:
+            return float('nan')
+        
+        # ✅ ENHANCED ZONE LOGIC: Mapping untuk 360° coverage
+        # Konversi dari 0-360° ke zona robot:
+        # 0°-90° : Kiri ke Depan
+        # 90°-180° : Depan ke Kanan  
+        # 180°-270° : Kanan ke Belakang
+        # 270°-360° : Belakang ke Kiri
+        
+        # Mapping ke zona original (0-180°) untuk kompatibilitas
+        if angle_deg <= 180:
+            # Area depan-samping (sesuai logika original)
+            mapped_angle = angle_deg
+        else:
+            # Area belakang (180°-360°) -> map ke zona belakang baru
+            mapped_angle = angle_deg
+        
+        # Tentukan zona dan terapkan batas maksimal
+        if mapped_angle <= 180:
+            # Gunakan logika zona original
+            if self.center_zone_start <= mapped_angle <= self.center_zone_end:
+                # Zona tengah (depan): 30° - 150°
+                max_range = self.center_zone_range
+            else:
+                # Zona samping: 0°-30° dan 150°-180°
+                max_range = self.side_zone_range
+        else:
+            # ✅ ZONA BELAKANG BARU: 180°-360°
+            max_range = self.rear_zone_range
+        
+        # Terapkan filtering
+        if range_val > max_range:
+            if self.clip_far_objects:
+                return max_range
+            else:
+                return float('nan')
+        else:
+            return range_val
+
+    def apply_zone_filter(self, angle_deg, range_val):
+        """
+        Fungsi zona filtering original (unchanged)
+        """
+        # Handle nilai invalid
+        if math.isnan(range_val) or math.isinf(range_val):
+            return range_val
+        
+        # Filter jarak minimum
+        if range_val < self.min_range:
+            return float('nan')
+        
+        # Tentukan zona dan terapkan batas maksimal
+        if self.center_zone_start <= angle_deg <= self.center_zone_end:
+            # Zona tengah (30° - 150°): area depan
+            max_range = self.center_zone_range
+        else:
+            # Zona samping: area kiri dan kanan
+            max_range = self.side_zone_range
+        
+        # Terapkan filtering
+        if range_val > max_range:
+            if self.clip_far_objects:
+                return max_range
+            else:
+                return float('nan')
+        else:
+            return range_val
+
+    def angle_to_index(self, scan_msg, angle):
+        """
+        Konversi sudut ke indeks array ranges (unchanged)
+        """
+        if scan_msg.angle_increment == 0:
+            return 0
+        
+        index = int((angle - scan_msg.angle_min) / scan_msg.angle_increment)
+        return index
+
+    def normalize_angle(self, angle):
+        """
+        Normalisasi sudut ke rentang [-pi, pi] (unchanged)
+        """
+        while angle > math.pi:
+            angle -= 2.0 * math.pi
+        while angle < -math.pi:
+            angle += 2.0 * math.pi
+        return angle
+
+
+def main(args=None):
+    rclpy.init(args=args)
+    
+    try:
+        node = LaserFilter()
+        
+        print("Enhanced Zone-Based LaserScan Filter Node started!")
+        print("Configuration:")
+        print(f"  Sensor range: {node.min_angle_deg}° to {node.max_angle_deg}°")
+        print(f"  Center zone (30°-150°): max {node.center_zone_range}m")
+        print(f"  Side zones (0°-30°, 150°-180°): max {node.side_zone_range}m")
+        if node.enable_rear_zone:
+            print(f"  Rear zone (180°-360°): max {node.rear_zone_range}m")
+        else:
+            print(f"  Rear zone: DISABLED")
+        print("Press Ctrl+C to stop...")
+        
+        rclpy.spin(node)
+        
+    except KeyboardInterrupt:
+        print("\nShutting down Enhanced Zone-Based LaserScan Filter Node...")
+    except Exception as e:
+        print(f"Error: {e}")
+    finally:
+        if 'node' in locals():
+            node.destroy_node()
+        rclpy.shutdown()
+
+
+if __name__ == '__main__':
+    main()
